@@ -1,0 +1,124 @@
+﻿using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Windows.Forms;
+using YoutubePIP.Models;
+using YoutubePIP.Windows;
+
+static class Tests
+{
+    const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Instance;
+    static readonly Assembly App = typeof(AppSettings).Assembly;
+    static void Check(bool ok, string text) { if (!ok) throw new Exception(text); Console.WriteLine("PASS " + text); }
+    static IEnumerable<Control> All(Control parent) { foreach (Control c in parent.Controls) { yield return c; foreach (var child in All(c)) yield return child; } }
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    sealed class Host : Form
+    {
+        internal int Received;
+        internal Func<int, IntPtr, bool>? Match;
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0312 && Match?.Invoke(m.WParam.ToInt32(), m.LParam) == true) { Received++; return; }
+            base.WndProc(ref m);
+        }
+    }
+    [STAThread] static int Main()
+    {
+        try
+        {
+            var settings = new AppSettings(); Check(settings.HideWindowShortcut == 0, "hide shortcut defaults to unassigned");
+            var popupType = App.GetType("YoutubePIP.Windows.NewSettingsPopup")!;
+            using (var popup = (Form)Activator.CreateInstance(popupType, Hidden, null, new object[] { "단축키 설정" }, null)!)
+            {
+                popupType.GetMethod("AddShortcuts", Hidden)!.Invoke(popup, new object[] { settings });
+                var key = All(popup).OfType<Button>().Single(b => b.AccessibleName == "화면 숨기기 단축키");
+                popupType.GetField("_shortcutProperty", Hidden)!.SetValue(popup, nameof(AppSettings.HideWindowShortcut));
+                popupType.GetField("_shortcutButton", Hidden)!.SetValue(popup, key);
+                var msg = Message.Create(IntPtr.Zero, 0x100, IntPtr.Zero, IntPtr.Zero);
+                var combination = Keys.Control | Keys.Alt | Keys.H;
+                popupType.GetMethod("ProcessCmdKey", Hidden)!.Invoke(popup, new object[] { msg, combination });
+                Check(settings.HideWindowShortcut == (int)combination, "hide key capture writes popup draft");
+                Check(JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(settings))!.HideWindowShortcut == (int)combination, "hide shortcut survives JSON round trip");
+                void Capture(string property, string accessible, Keys value)
+                {
+                    popupType.GetField("_shortcutProperty", Hidden)!.SetValue(popup, property);
+                    popupType.GetField("_shortcutButton", Hidden)!.SetValue(popup, All(popup).OfType<Button>().Single(b => b.AccessibleName == accessible));
+                    popupType.GetMethod("ProcessCmdKey", Hidden)!.Invoke(popup, new object[] { msg, value });
+                }
+                settings.ShortcutsEnabled = true;
+                Capture(nameof(AppSettings.ShortsNextShortcut), "쇼츠 다음 영상 단축키", Keys.Control | Keys.D);
+                Capture(nameof(AppSettings.ShortsPreviousShortcut), "쇼츠 이전 영상 단축키", Keys.Control | Keys.F);
+                Capture(nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키", Keys.Control | Keys.F);
+                bool HasError(string accessible)
+                {
+                    var control = All(popup).OfType<Button>().Single(b => b.AccessibleName == accessible);
+                    return (bool)control.GetType().GetProperty("HasError", Hidden)!.GetValue(control)!;
+                }
+                Check(HasError("화면 숨기기 단축키") && HasError("쇼츠 이전 영상 단축키"), "real key conflicts mark both bindings");
+                Capture(nameof(AppSettings.ShortsPreviousShortcut), "쇼츠 이전 영상 단축키", Keys.Control | Keys.J);
+                Check(!HasError("화면 숨기기 단축키") && !HasError("쇼츠 이전 영상 단축키"), "changing conflicting key clears both errors immediately");
+                Capture(nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키", Keys.Escape);
+                Capture(nameof(AppSettings.ShortsNextShortcut), "쇼츠 다음 영상 단축키", Keys.Escape);
+                Capture(nameof(AppSettings.ShortsPreviousShortcut), "쇼츠 이전 영상 단축키", Keys.Escape);
+                Check(settings.HideWindowShortcut == 0 && settings.ShortsNextShortcut == 0 && settings.ShortsPreviousShortcut == 0, "ESC can clear every shortcut");
+                Capture(nameof(AppSettings.ClickThroughShortcut), "클릭스루 단축키", Keys.Control | Keys.Alt | Keys.M);
+                Capture(nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키", Keys.Control | Keys.Alt | Keys.M);
+                Check(HasError("클릭스루 단축키") && HasError("화면 숨기기 단축키"), "click-through and hide conflict highlighted");
+                Capture(nameof(AppSettings.ClickThroughShortcut), "클릭스루 단축키", Keys.Escape);
+                Capture(nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키", Keys.Escape);
+                Check(!HasError("화면 숨기기 단축키") && !HasError("쇼츠 다음 영상 단축키") && !HasError("쇼츠 이전 영상 단축키"), "unassigned bindings do not conflict even when enabled");
+                Check(((Button)popupType.GetField("_applyButton", Hidden)!.GetValue(popup)!).Enabled, "all-unassigned draft can be applied");
+                Check(typeof(AppSettings).GetProperty("WebtoonDownShortcut") is null && !All(popup).Any(c => c.AccessibleName == "아래로 스크롤 단축키"), "Webtoon key settings removed while Shorts controls remain");
+                var clear = All(popup).OfType<Button>().Single(b => b.AccessibleName == "화면 숨기기 단축키 해제");
+                typeof(Button).GetMethod("OnClick", Hidden)!.Invoke(clear, new object[] { EventArgs.Empty });
+                Check(settings.HideWindowShortcut == 0, "hide shortcut can be cleared");
+            }
+            using (var dialog = new NewSettingsDialog(settings, new YoutubePIP.Services.SettingsStore(System.IO.Path.Combine(AppContext.BaseDirectory, "dialog-test.json"))))
+            {
+                Check(All(dialog).Any(c => c.AccessibleName == "단축키 설정"), "PIP settings contain combined shortcut settings");
+                typeof(NewSettingsDialog).GetMethod("Edit", Hidden)!.Invoke(dialog, new object[] { nameof(AppSettings.HideWindowShortcut), (int)(Keys.Control | Keys.Alt | Keys.H) });
+                Check(settings.HideWindowShortcut == 0, "unsaved shortcut does not change live settings");
+                typeof(NewSettingsDialog).GetMethod("ResetDraft", Hidden)!.Invoke(dialog, null);
+                Check(((AppSettings)typeof(NewSettingsDialog).GetField("_draft", Hidden)!.GetValue(dialog)!).HideWindowShortcut == 0, "cancel restores saved shortcut");
+            }
+            var keyType = App.GetType("YoutubePIP.Services.ShortcutKeys")!;
+            var validate = keyType.GetMethod("ValidateSettings", BindingFlags.NonPublic | BindingFlags.Static)!;
+            int value = (int)(Keys.Control | Keys.Alt | Keys.H);
+            settings.ShortsNextShortcut = value; settings.HideWindowShortcut = value;
+            Check(((System.Collections.IDictionary)validate.Invoke(null, new object[] { settings })!).Count == 2, "duplicate assigned shortcuts rejected");
+            settings.ShortcutsEnabled = false;
+            Check(((System.Collections.IDictionary)validate.Invoke(null, new object[] { settings })!).Count == 0, "disabled scrolling shortcut does not conflict");
+            settings.ShortcutsEnabled = true; settings.ShortsNextShortcut = settings.ShortsPreviousShortcut = settings.HideWindowShortcut = 0;
+            Check(((System.Collections.IDictionary)validate.Invoke(null, new object[] { settings })!).Count == 0, "all-unassigned enabled settings validate successfully");
+            var global = App.GetType("YoutubePIP.Services.GlobalShortcuts")!;
+            using var host = new Host(); var handle = host.Handle;
+            using var registration = (IDisposable)Activator.CreateInstance(global, Hidden, null, new object[] { handle }, null)!;
+            var apply = global.GetMethod("TryApplyVisibility", Hidden)!;
+            int chosen = 0;
+            foreach (var key in new[] { Keys.F9, Keys.F10, Keys.F11, Keys.F8 })
+            {
+                int candidate = (int)(Keys.Control | Keys.Alt | Keys.Shift | key);
+                var attempt = new object[] { candidate, "" };
+                if ((bool)apply.Invoke(registration, attempt)!) { chosen = candidate; break; }
+                Console.WriteLine("REGISTER: " + attempt[1]);
+            }
+            var optionsType = App.GetType("YoutubePIP.Services.ShortcutOptions")!;
+            using var emptyRegistration = (IDisposable)Activator.CreateInstance(global, Hidden, null, new object[] { handle }, null)!;
+            var emptyOptions = Activator.CreateInstance(optionsType, true, 0, 0)!;
+            Check((bool)global.GetMethod("TryApply", Hidden)!.Invoke(emptyRegistration, new object[] { emptyOptions, "" })!, "enabled mode with no keys registers nothing without error");
+            Check(chosen != 0, "visibility hotkey registers without a browser source or mode");
+            var matches = global.GetMethod("Matches", Hidden)!;
+            host.Match = (id, data) => (bool)matches.Invoke(registration, new object[] { id, data })!;
+            var packed = new IntPtr(((chosen & (int)Keys.KeyCode) << 16) | 7);
+            Check(!host.Visible, "test host is hidden");
+            SendMessage(handle, 0x0312, new IntPtr(0x5943), packed);
+            Check(host.Received == 1, "registered visibility message reaches hidden window");
+            var directionArgs = new object[] { 0x5943, packed, 0 };
+            Check(!(bool)global.GetMethod("TryGetDirection", Hidden)!.Invoke(registration, directionArgs)!, "visibility message cannot become scrolling input");
+            Check((bool)apply.Invoke(registration, new object[] { 0, "" })!, "zero disables registered visibility hotkey");
+            Check(!host.Match(0x5943, packed), "cleared shortcut ignores queued messages");
+            return 0;
+        }
+        catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+    }
+}

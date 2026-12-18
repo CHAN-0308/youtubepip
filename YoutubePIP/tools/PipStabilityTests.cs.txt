@@ -1,0 +1,316 @@
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using YoutubePIP.Models;
+using YoutubePIP.Services;
+using YoutubePIP.Windows;
+
+static class Tests
+{
+    const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Instance;
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr handle, int id, uint mods, uint key);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr handle, int id);
+    static void Check(bool ok, string message)
+    {
+        if (!ok) throw new Exception(message);
+        Console.WriteLine("PASS " + message);
+    }
+
+    static void Pump(int ms)
+    {
+        var timer = Stopwatch.StartNew();
+        do { Application.DoEvents(); Thread.Sleep(5); } while (timer.ElapsedMilliseconds < ms);
+    }
+
+    static void ExpectBlocked(SettingsStore store, AppSettings settings, string reason)
+    {
+        try { store.Save(settings); }
+        catch (IOException) { Console.WriteLine("PASS " + reason); return; }
+        throw new Exception(reason);
+    }
+
+    static void Persistence(string path)
+    {
+        const string legacy = "{\"PipX\":241,\"Unknown\":true}";
+        File.WriteAllText(path, legacy);
+        var store = new SettingsStore(path);
+        var settings = store.Load();
+        store.Save(settings);
+        Check(settings.PipX == 241 && File.ReadAllText(path) == legacy && !File.Exists(path+".bak"), "unchanged legacy JSON preserved");
+        settings.PipX++;
+        store.Save(settings);
+        Check(File.ReadAllText(path+".bak") == legacy, "previous snapshot kept");
+        string good = File.ReadAllText(path);
+        settings.PipX++;
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            ExpectBlocked(store, settings, "locked destination rejected");
+        Check(File.ReadAllText(path) == good && !Directory.EnumerateFiles(Path.GetDirectoryName(path)!, "*.tmp").Any(), "failed save leaves no partial file");
+        store.Save(settings);
+        File.WriteAllText(path, "{");
+        settings = store.Load();
+        Check(settings.PipX == 242 && File.ReadAllText(path) == good && File.ReadAllText(path+".bak") == good &&
+            File.ReadAllText(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.corrupt-*").Single()) == "{", "corrupt file preserved and backup restored");
+        File.Delete(path);
+        Check(store.Load().PipX == 242 && File.ReadAllText(path) == good, "missing primary restored");
+        File.WriteAllText(path, legacy);
+        settings.PipX++;
+        ExpectBlocked(store, settings, "external edits protected");
+        File.WriteAllText(path, "{");
+        File.WriteAllText(path+".bak", "null");
+        ExpectBlocked(store, store.Load(), "corrupt pair protected");
+        Check(File.ReadAllText(path) == "{" && File.ReadAllText(path+".bak") == "null", "both damaged files intact");
+    }
+
+    static void Hotkeys(string path)
+    {
+        var store = new SettingsStore(path);
+        var settings = store.Load();
+        using var host = new Form();
+        using var dialog = new NewSettingsDialog(settings, store);
+        var edit = typeof(NewSettingsDialog).GetMethod("Edit", Hidden)!;
+        var save = typeof(NewSettingsDialog).GetMethod("SaveDraft", Hidden)!;
+        int combo = (int)(Keys.Control | Keys.Alt | Keys.Shift | Keys.F21);
+        Check(RegisterHotKey(host.Handle, 1, 7, (uint)Keys.F21), "test host owns combination");
+        try
+        {
+            edit.Invoke(dialog, new object[] { nameof(settings.HideWindowShortcut), combo });
+            save.Invoke(dialog, null);
+            Check(settings.HideWindowShortcut == 0 && !File.Exists(path), "occupied visibility shortcut blocked before save");
+            edit.Invoke(dialog, new object[] { nameof(settings.HideWindowShortcut), 0 });
+            edit.Invoke(dialog, new object[] { nameof(settings.ClickThroughShortcut), combo });
+            save.Invoke(dialog, null);
+            Check(settings.ClickThroughShortcut == 0 && !File.Exists(path), "occupied click-through shortcut rejected");
+            edit.Invoke(dialog, new object[] { nameof(settings.ClickThroughShortcut), 0 });
+            edit.Invoke(dialog, new object[] { nameof(settings.ShortcutsEnabled), true });
+            edit.Invoke(dialog, new object[] { nameof(settings.ShortsNextShortcut), combo });
+            save.Invoke(dialog, null);
+            Check(!settings.ShortcutsEnabled && !File.Exists(path), "occupied navigation shortcut blocked before save");
+        }
+        finally { UnregisterHotKey(host.Handle, 1); }
+        save.Invoke(dialog, null);
+        Check(settings.ShortcutsEnabled && store.Load().ShortsNextShortcut == combo, "valid draft saved after release");
+    }
+
+    static void Window(string path)
+    {
+        var store = new SettingsStore(path);
+        var settings = store.Load();
+        using var source = new Form { Text = "Test source", Size = new Size(480, 360) };
+        using var pip = new PipWindow(settings, store);
+        object? Call(string name, params object[] args) => typeof(PipWindow).GetMethod(name, Hidden)!.Invoke(pip, args);
+        T Field<T>(string name) => (T)typeof(PipWindow).GetField(name, Hidden)!.GetValue(pip)!;
+        var watch = Field<System.Windows.Forms.Timer>("_watch");
+        source.Show();
+        pip.Show();
+        Pump(400);
+        Check(!File.Exists(path) && watch.Enabled, "startup is read-only");
+        Call("OnResizeBegin", EventArgs.Empty);
+        pip.Left += 4;
+        pip.Width += 12;
+        Pump(380);
+        Check(!File.Exists(path), "no mid-drag write");
+        Call("OnResizeEnd", EventArgs.Empty);
+        Check(File.Exists(path) && !File.Exists(path+".bak"), "single drag-end write");
+        string first = File.ReadAllText(path);
+        pip.Width += 4;
+        pip.Width += 8;
+        Check(File.ReadAllText(path) == first, "burst deferred");
+        Pump(420);
+        Check(File.ReadAllText(path+".bak") == first && new SettingsStore(path).Load().PipWidth == pip.Width, "burst saved once");
+        Call("SetSource", source.Handle, source.Text);
+        Check(Field<IntPtr>("_thumbnail") != IntPtr.Zero && Field<object>("_lastThumbnail") != null && watch.Interval <= 800, "DWM stream registered");
+        Call("ToggleShortsMode");
+        Check(settings.ShortsModeEnabled, "browser mode started");
+        pip.WindowState = FormWindowState.Minimized;
+        Pump(80);
+        Check(!watch.Enabled && Field<object>("_shortsContext") == null, "minimize pauses updates and input");
+        Call("RestoreWindow");
+        Pump(80);
+        Check(watch.Enabled && pip.WindowState == FormWindowState.Normal && Field<object>("_shortsContext") != null, "restore resumes input");
+        Call("ToggleWindowVisibility");
+        Check(!pip.Visible && !watch.Enabled, "hide pauses timer");
+        source.Close();
+        Call("RestoreWindow");
+        Pump(80);
+        Check(watch.Enabled && pip.Visible && !settings.ShortsModeEnabled && !settings.WebtoonModeEnabled &&
+            Field<IntPtr>("_thumbnail") == IntPtr.Zero, "closed source detached on resume");
+        using var second = new Form { Text = "Webtoon source" };
+        second.Show();
+        Call("SetSource", second.Handle, second.Text);
+        using var menu = pip.BuildContextMenu();
+        Call("PrepareContextMenu", menu);
+        menu.Items.Cast<ToolStripItem>().Single(item => item.Text == "웹툰 모드").PerformClick();
+        Check(settings.WebtoonModeEnabled, "webtoon enabled via menu");
+        second.Close();
+        Call("RefreshView");
+        Check(!settings.WebtoonModeEnabled && Field<IntPtr>("_thumbnail") == IntPtr.Zero, "webtoon cleared on active source loss");
+        int x = pip.Left + 6;
+        pip.Left = x;
+        pip.Close();
+        Check(new SettingsStore(path).Load().PipX == x && !watch.Enabled, "close flushes last move");
+    }
+
+    static void Sizing()
+    {
+        var map = typeof(PipWindow).Assembly.GetType("YoutubePIP.Services.VideoRegion")!.GetMethod("Map", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var left = new Rectangle(-1520, 120, 640, 360);
+        Rectangle Map(params Rectangle[] players) => (Rectangle)map.Invoke(null, new object[] { players,
+            new Rectangle(-1600, 0, 1600, 900), new Size(2000,1125) })!;
+        Check(Map(left) == new Rectangle(100,150,800,450), "negative desktop and scaled thumbnail");
+        Check(Map(left, new Rectangle(-700,120,640,360)).IsEmpty && Map(new Rectangle(-1650,120,640,360)).IsEmpty,
+            "ambiguous and clipped players rejected");
+        var frame = new Rectangle(29,229,1303,732);
+        var video = new Rectangle(29,229,1302,733);
+        Rectangle Whale(params Rectangle[] candidates) => (Rectangle)map.Invoke(null, new object[] { candidates,
+            new Rectangle(-9,-9,1938,1038), new Size(1938,1038) })!;
+        Check(Whale(frame,video) == new Rectangle(38,238,1303,732), "Whale player and video round to different sizes");
+        Check((Rectangle)map.Invoke(null, new object[]{new[]{frame,video}, new Rectangle(0,0,1920,1020), new Size(1920,1020)})! == frame,
+            "maximized visible frame preserves native pixels");
+        Check(Whale(frame, new Rectangle(30,228,1303,732)) == Whale(frame), "fractional DPI origin shift");
+        Check(Whale(frame,video, new Rectangle(1360,229,400,225)).IsEmpty, "unrelated player remains ambiguous");
+        Check(Whale(frame, new Rectangle(35,229,1303,732)).IsEmpty, "distinct overlapping frames rejected");
+        var fit = typeof(PipWindow).GetMethod("FitSizingEdge", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var proposed = new Rectangle(100, 100, 644, 488);
+        for (int edge = 1; edge <= 8; edge++)
+        {
+            var r = (Rectangle)fit.Invoke(null, new object[] { proposed, edge, new Size(16,9), new Size(300,190) })!;
+            Check((edge is 3 or 6 ? r.Size == new Size(804, 488) : r.Size == new Size(644, 398)) &&
+                (edge is 1 or 4 or 7 ? r.Right == proposed.Right : r.Left == proposed.Left) &&
+                (edge is 3 or 4 or 5 ? r.Bottom == proposed.Bottom : r.Top == proposed.Top), "aspect and anchor " + edge);
+        }
+    }
+
+    static void Diagnostics(string path)
+    {
+        var type = typeof(PipWindow).Assembly.GetType("YoutubePIP.Services.DiagnosticLog")!;
+        object logger = Activator.CreateInstance(type, Hidden, null, new object[] { path }, null)!;
+        File.WriteAllBytes(path, new byte[256 * 1024]);
+        type.GetMethod("Write", Hidden)!.Invoke(logger, new object[] { "sample" });
+        Check(SpinWait.SpinUntil(() => File.Exists(path+".old") && File.Exists(path) && new FileInfo(path).Length > 0, 3000)
+            && File.ReadAllText(path).Contains("sample"), "diagnostic log rolls over");
+    }
+
+    static void Transfer(string folder)
+    {
+        string path = Path.Combine(folder,"live.json"), backup = Path.Combine(folder,"backup.json");
+        var store = new SettingsStore(path);
+        var live = store.Load();
+        live.LastSourceTitle = "private-title";
+        var transfer = typeof(PipWindow).Assembly.GetType("YoutubePIP.Services.SettingsTransfer")!;
+        var export = transfer.GetMethod("Export", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var portable = new AppSettings { OpacityPercent = 76, AlwaysOnTop = false, AutoReconnect = true,
+            LastSourceTitle = "private-title", ClickThroughShortcut = (int)(Keys.Control | Keys.Alt | Keys.F20) };
+        export.Invoke(null, new object[]{backup, portable, path});
+        Check(!File.ReadAllText(backup).Contains("private-title"), "window title excluded from export");
+        try { export.Invoke(null, new object[]{path, portable, path}); throw new Exception("overwrote live settings"); }
+        catch (TargetInvocationException ex) when (ex.InnerException is InvalidDataException) { }
+        using var dialog = new NewSettingsDialog(live, store);
+        void Call(string method, params object[] args) => typeof(NewSettingsDialog).GetMethod(method, Hidden)!.Invoke(dialog, args);
+        AppSettings Draft() => (AppSettings)typeof(NewSettingsDialog).GetField("_draft", Hidden)!.GetValue(dialog)!;
+        IEnumerable<Control> Children(Control parent) => parent.Controls.Cast<Control>().SelectMany(c => Children(c).Prepend(c));
+        var top = Children(dialog).OfType<CheckBox>().Single(c => c.AccessibleName == "항상 위에 표시");
+        top.Checked = false;
+        var slider = Children(dialog).Single(c => c.AccessibleRole == AccessibleRole.Slider);
+        slider.GetType().GetMethod("OnKeyDown", Hidden)!.Invoke(slider, new object[]{new KeyEventArgs(Keys.Left)});
+        Check(!Draft().AlwaysOnTop && Draft().OpacityPercent == 99 && live.AlwaysOnTop && live.OpacityPercent == 100,
+            "display switches and slider edit draft only");
+        Call("ResetDraft");
+        Call("LoadBackup", backup);
+        Check(Draft().OpacityPercent == 76 && live.OpacityPercent == 100 && !File.Exists(path), "import stays in draft");
+        Call("ResetDraft");
+        Check(Draft().AlwaysOnTop && !Draft().AutoReconnect, "cancel imported settings");
+        foreach (string invalid in new[]{"{}", "{\"OpacityPercent\":8}", "{\"OpacityPercent\":90,\"OpacityPercent\":75}",
+            "{\"ClickThroughShortcut\":131144,\"HideWindowShortcut\":131144}", "{\"AlwaysOnTop\":\"false\"}"})
+        {
+            string bad = Path.Combine(folder, "invalid.json");
+            File.WriteAllText(bad, invalid);
+            try { Call("LoadBackup", bad); throw new Exception("invalid settings accepted"); }
+            catch (TargetInvocationException ex) when (ex.InnerException is InvalidDataException) { }
+        }
+        Check(Draft().OpacityPercent == 100 && !File.Exists(path), "invalid import rejected before editing");
+        Call("LoadBackup", backup);
+        Call("SaveDraft");
+        var saved = store.Load();
+        Check(saved.AutoReconnect && !saved.AlwaysOnTop && saved.OpacityPercent == 76 &&
+            saved.ClickThroughShortcut == portable.ClickThroughShortcut && saved.LastSourceTitle == "private-title", "transfer saved with local identity");
+    }
+
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, int message, IntPtr id, IntPtr data);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window, int index);
+    static void Player(string title)
+    {
+        using var form = new Form { Text = title, FormBorderStyle = FormBorderStyle.None, ClientSize = new Size(620,450),
+            StartPosition = FormStartPosition.Manual, Location = new Point(45,45) };
+        // A browser may expose two slightly different bounds for the same frame.
+        form.Controls.Add(new Button { AccessibleName = "YouTube Video Player", Bounds = new Rectangle(30,70,511,289) });
+        form.Controls.Add(new Button { Name = "movie_player", AccessibleName = "Player", Bounds = new Rectangle(30,70,512,288) });
+        using var timer = new System.Windows.Forms.Timer { Interval = 30000 };
+        timer.Tick += (_,_) => form.Close();
+        timer.Start();
+        Application.Run(form);
+    }
+
+    static void Browser(string path)
+    {
+        string title = "Video-test-" + Guid.NewGuid().ToString("N");
+        using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, title) { UseShellExecute = false })!;
+        try
+        {
+            var store = new SettingsStore(path);
+            var settings = store.Load();
+            settings.AlwaysOnTop = false;
+            settings.AutoReconnect = true;
+            settings.LastSourceTitle = title;
+            settings.LastSourceProcess = "whale";
+            settings.ClickThroughShortcut = (int)(Keys.Alt | Keys.Control | Keys.F20);
+            store.Save(settings);
+            Check(SpinWait.SpinUntil(() => WindowCatalog.GetWindows().Any(w=>w.Title==title),5000), "synthetic browser ready");
+            var entry = WindowCatalog.GetWindows().Single(w=>w.Title==title);
+            var match = typeof(WindowCatalog).GetMethod("MatchBrowser", BindingFlags.NonPublic | BindingFlags.Static)!;
+            Check(match.Invoke(null, new object[]{new[]{ entry,entry },"whale",title}) == null &&
+                match.Invoke(null, new object[]{new[]{entry},"chrome",title}) == null, "ambiguous or mismatched browser ignored");
+            using var pip = new PipWindow(settings,store);
+            pip.Show();
+            Pump(400);
+            object? Call(string name, params object[] args) => typeof(PipWindow).GetMethod(name, Hidden)!.Invoke(pip,args);
+            Check(!pip.TopMost && (IntPtr)typeof(PipWindow).GetField("_source",Hidden)!.GetValue(pip)! == entry.Handle &&
+                !File.Exists(path+".bak"), "opt-in reconnect without startup autosave");
+            void Toggle() => SendMessage(pip.Handle,0x312,(IntPtr)0x5944,(IntPtr)(((int)Keys.F20 << 16) | 3));
+            Toggle();
+            Check(settings.ClickThrough && (GetWindowLong(pip.Handle,-20) & 0x20) != 0, "hotkey enables transparent mouse input");
+            Toggle();
+            Check(!settings.ClickThrough && (GetWindowLong(pip.Handle,-20) & 0x20) == 0, "hotkey restores interactive input");
+            var task = (Task)Call("FitVideoAsync")!;
+            var sw = Stopwatch.StartNew();
+            while(!task.IsCompleted && sw.ElapsedMilliseconds < 6000) Pump(15);
+            Check(task.IsCompletedSuccessfully && settings.CropX == 30 && settings.CropY == 70 &&
+                settings.CropWidth == 512 && settings.CropHeight == 288,
+                $"UIA player mapped to DWM crop {settings.CropX},{settings.CropY} {settings.CropWidth}x{settings.CropHeight}");
+            Call("ClearSource",false);
+            Check(store.Load().LastSourceProcess == "", "manual disconnect forgets source");
+            pip.Close();
+        }
+        finally { child.Refresh(); if (!child.HasExited) { child.CloseMainWindow(); child.WaitForExit(3000); } }
+    }
+
+    [STAThread] static void Main(string[] args)
+    {
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        if (args.Length == 1) { Player(args[0]); return; }
+        Environment.SetEnvironmentVariable("YOUTUBEPIP_DIAGNOSTICS", "0");
+        var dir = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, Guid.NewGuid().ToString("N")));
+        try
+        {
+            Transfer(dir.FullName);
+            Browser(Path.Combine(dir.FullName, "browser.json"));
+            Persistence(Path.Combine(dir.FullName, "store.json"));
+            Sizing();
+            Diagnostics(Path.Combine(dir.FullName, "test.log"));
+            Hotkeys(Path.Combine(dir.FullName, "keys.json"));
+            Window(Path.Combine(dir.FullName, "window.json"));
+        }
+        finally { foreach (var file in dir.GetFiles()) file.Delete(); dir.Delete(); }
+    }
+}

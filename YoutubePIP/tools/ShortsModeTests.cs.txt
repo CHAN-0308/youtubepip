@@ -1,0 +1,341 @@
+﻿using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq.Expressions;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using YoutubePIP.Models;
+using YoutubePIP.Windows;
+
+// This test executable is deliberately named whale to exercise the browser
+// process allowlist using only our own offscreen native windows.
+internal static class Program
+{
+    const BindingFlags Static = BindingFlags.NonPublic | BindingFlags.Static;
+    const BindingFlags Instance = BindingFlags.NonPublic | BindingFlags.Instance;
+    static readonly Assembly App = typeof(AppSettings).Assembly;
+    static void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
+    [STAThread]
+    static int Main(string[] command)
+    {
+        try {
+            if(command.Length>0 && command[0]=="reserve") {
+                Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+                Fixture.Create();
+                try {
+                    var type=App.GetType("YoutubePIP.Services.GlobalShortcuts")!;
+                    using var reservation=(IDisposable)type.GetConstructors(Instance).Single().Invoke(new object[]{Fixture.Root});
+                    var optionsType=App.GetType("YoutubePIP.Services.ShortcutOptions")!;
+                    var options=Activator.CreateInstance(optionsType,true,int.Parse(command[1]),0)!;
+                    var args=new object[]{options,""};
+                    Check((bool)type.GetMethod("TryApply",Instance)!.Invoke(reservation,args)!,"Reservation failed: "+args[1]);
+                    Console.WriteLine("READY");Console.Out.Flush();Console.ReadLine();
+                } finally {Fixture.Destroy();}
+                return 0;
+            }
+            if(command.Length>0 && command[0]=="invoke") {
+                Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+                var navigation=App.GetType("YoutubePIP.Services.ShortsNavigation")!;
+                var contextType=App.GetType("YoutubePIP.Services.ShortsWheelContext")!;
+                var context=Activator.CreateInstance(contextType,new IntPtr(long.Parse(command[1])),uint.Parse(command[2]),new Rectangle(0,0,420,300),new Rectangle(0,0,420,300),1L)!;
+                var args=new object[]{context,new Point(210,150),int.Parse(command[3]),CancellationToken.None,Environment.TickCount64+5000,""};
+                bool result=Task.Run(()=>(bool)navigation.GetMethod("TryInvoke",Static)!.Invoke(null,args)!).GetAwaiter().GetResult();
+                Console.WriteLine("INVOKE result="+result+" error="+args[5]);
+                if(!result) {
+                    var root=System.Windows.Automation.AutomationElement.FromHandle(new IntPtr(long.Parse(command[1])));
+                    foreach(System.Windows.Automation.AutomationElement e in root.FindAll(System.Windows.Automation.TreeScope.Descendants,System.Windows.Automation.Condition.TrueCondition))
+                        Console.WriteLine(e.Current.ControlType.ProgrammaticName+" name="+e.Current.Name+" off="+e.Current.IsOffscreen+" bounds="+e.Current.BoundingRectangle);
+                }
+                return result?0:1;
+            }
+            Run(); return 0;
+        }
+        catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+    }
+    static void Run()
+    {
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        var routing = App.GetType("YoutubePIP.Services.ShortsWheelController")!;
+        var contextType = App.GetType("YoutubePIP.Services.ShortsWheelContext")!;
+        var accumulatorType = App.GetType("YoutubePIP.Services.ShortsWheelAccumulator")!;
+        var counter = Activator.CreateInstance(accumulatorType, true)!;
+        var push = accumulatorType.GetMethod("Push", Instance)!;
+        int Push(int delta, long time) => (int)push.Invoke(counter, new object[] { delta, time })!;
+        Check(Push(-60,0)==0 && Push(-60,10)==-120, "High-resolution wheel accumulation");
+        Check(Push(-120,100)==0 && Push(-120,500)==-120 && Push(120,1000)==120, "Burst limit and reverse direction");
+        Console.WriteLine("PASS: partial detents, debounce, reverse direction.");
+            var navigation = App.GetType("YoutubePIP.Services.ShortsNavigation")!;
+            var nameMatches = navigation.GetMethod("IsNavigationName",Static)!;
+            bool Name(string name,int delta)=>(bool)nameMatches.Invoke(null,new object[]{name,delta})!;
+            Check(Name("다음 동영상",-120) && Name("Next video (Down arrow)",-120) &&
+                Name("이전 동영상",120) && !Name("Next video",120) && !Name("다음",-120) && !Name("Next video advertisement",-120), "Unsafe navigation button matching");
+            Console.WriteLine("PASS: exact Korean/English Shorts navigation names and direction.");
+            TestBackgroundInvocation(navigation, contextType);
+
+        IntPtr foreground = Fixture.GetForegroundWindow();
+        Fixture.Create();
+        try
+        {
+            TestShortcuts();
+            var bounds = new Rectangle(100,200,640,360);
+            var crop = new Rectangle(50,30,400,200);
+            uint pid = (uint)Environment.ProcessId;
+            var context = Activator.CreateInstance(contextType, Fixture.Root, pid, bounds, crop, 1L)!;
+            var mapArgs = new object[] { context, new Point(420,380), Point.Empty };
+            Check((bool)routing.GetMethod("TryMapPoint",Static)!.Invoke(null,mapArgs)! && (Point)mapArgs[2]==new Point(250,130), "Crop coordinate mapping");
+            mapArgs[1]=new Point(420,560);
+            Check(!(bool)routing.GetMethod("TryMapPoint",Static)!.Invoke(null,mapArgs)!, "Footer must not map to browser");
+            var negative = Activator.CreateInstance(contextType, Fixture.Root,pid,new Rectangle(-1000,-500,640,360),crop,1L)!;
+            mapArgs=new object[] {negative,new Point(-680,-320),Point.Empty};
+            Check((bool)routing.GetMethod("TryMapPoint",Static)!.Invoke(null,mapArgs)! && (Point)mapArgs[2]==new Point(250,130), "Negative monitor mapping");
+            Console.WriteLine("PASS: crop mapping, letterbox/footer exclusion, negative monitor origin.");
+
+            var args = new object[] {context,new Point(420,380),-120,""};
+            Check((bool)routing.GetMethod("TryForward",Static)!.Invoke(null,args)!, "Browser forwarding: "+args[3]);
+            Fixture.Pump();
+            Check(Fixture.Wheels==1 && Fixture.Delta==-120 && Fixture.X<0 && Fixture.Y<0, "Renderer wheel delivery and signed coordinates");
+            Check(Fixture.GetForegroundWindow()==foreground, "Browser forwarding changed foreground");
+            Console.WriteLine("PASS: selected renderer receives wheel; foreground unchanged.");
+
+            var parameter=Expression.Parameter(typeof(Point));
+            var contains=Expression.Call(Expression.Constant(bounds),typeof(Rectangle).GetMethod("Contains",new[]{typeof(Point)})!,parameter);
+            var callbackType=typeof(Func<,>).MakeGenericType(typeof(Point),contextType);
+            var callback=Expression.Lambda(callbackType,Expression.Condition(contains,Expression.Constant(context,contextType),Expression.Constant(null,contextType)),parameter).Compile();
+            var controller=routing.GetConstructors(Instance).Single().Invoke(new object[]{Fixture.Root,callback});
+            try
+            {
+                var capture=routing.GetMethod("Capture",Instance)!;
+                Check(!(bool)capture.Invoke(controller,new object[]{new Point(0,0),-120})!, "Wheel outside video intercepted");
+                Check((bool)capture.Invoke(controller,new object[]{new Point(420,380),-120})!, "Video wheel not queued");
+                routing.GetMethod("ProcessPending",Instance)!.Invoke(controller,null);Fixture.Pump();
+                // This fake browser has no web document or Shorts controls. The
+                // background route must fail safely instead of posting a wheel
+                // that Chromium would discard or invoking an unrelated button.
+                Check(Fixture.Wheels==1, "Background route used blind native wheel fallback");
+                capture.Invoke(controller,new object[]{new Point(420,380),-120});
+                routing.GetMethod("Stop",Instance)!.Invoke(controller,null);
+                routing.GetMethod("ProcessPending",Instance)!.Invoke(controller,null);Fixture.Pump();
+                Check(Fixture.Wheels==1, "Disabled mode delivered stale wheel");
+                routing.GetMethod("Start",Instance)!.Invoke(controller,null);
+                Check((IntPtr)routing.GetField("_hook",Instance)!.GetValue(controller)! !=IntPtr.Zero,"Hook installation failed");
+                routing.GetMethod("Stop",Instance)!.Invoke(controller,null);
+                Check((IntPtr)routing.GetField("_hook",Instance)!.GetValue(controller)! ==IntPtr.Zero,"Hook not released");
+                Console.WriteLine("PASS: scoped queue, cancellation, hook install/uninstall.");
+            }
+            finally { ((IDisposable)controller).Dispose(); }
+
+            var stale=Activator.CreateInstance(contextType,Fixture.Root,pid+1,bounds,crop,1L)!;
+            args=new object[]{stale,new Point(420,380),-120,""};
+            Check(!(bool)routing.GetMethod("TryForward",Static)!.Invoke(null,args)!,"Stale process accepted");
+            args=new object[]{IntPtr.Zero,(uint)0};
+            Check(!(bool)routing.GetMethod("TryGetBrowserProcess",Static)!.Invoke(null,args)!,"Disconnected window accepted");
+
+            var settings=new AppSettings{PipWidth=900,PipHeight=1100,CropX=20,CropY=30,CropWidth=100,CropHeight=600,ShortsModeEnabled=true};
+            // Creating a WinForms handle can raise Move before the window is shown.
+            // Keep all autosaves in this test process, including events triggered by menu setup.
+            var store = new YoutubePIP.Services.SettingsStore(Path.Combine(AppContext.BaseDirectory, Guid.NewGuid() + ".json"));
+            store.Load();
+            using var pip = new PipWindow(settings, store);
+            typeof(PipWindow).GetMethod("Save",Instance)!.Invoke(pip,null);
+            Check(!File.Exists(store.FilePath), "PIP wrote settings before startup completed");
+            Check(!settings.ShortsModeEnabled,"Startup restored enabled Shorts mode");
+            Check(pip.Size==new Size(644,398) && settings.CropWidth==0 && settings.CropHeight==0,"Startup restored last crop dimensions");
+            using(var image=new Bitmap(pip.Width,pip.Height))
+            {
+                using(var graphics=Graphics.FromImage(image))typeof(PipWindow).GetMethod("DrawFooter",Instance)!.Invoke(pip,new object[]{graphics});
+                var hit=(Rectangle)typeof(PipWindow).GetField("_gearButton",Instance)!.GetValue(pip)!;
+                Check(hit.Top>=pip.Height-34 && hit.Bottom<=pip.Height,"Settings button exceeds footer");
+                using var header=image.Clone(new Rectangle(0,pip.Height-34,pip.Width,34),image.PixelFormat);
+                header.Save(Path.Combine(AppContext.BaseDirectory,"footer.png"));
+            }
+            Check(pip.TopMost && !settings.WebtoonModeEnabled, "Unexpected PIP startup state");
+            var clock = App.GetType("YoutubePIP.Windows.HeaderClockRenderer")!.GetMethod("FormatTime",Static)!;
+            var evening = new DateTime(2026,12,18,19,30,0);
+            Check((string)clock.Invoke(null,new object[]{evening,false})! == "19:30" &&
+                  (string)clock.Invoke(null,new object[]{evening,true})! == "오후 7:30","Clock format mismatch");
+            typeof(PipWindow).GetField("_shortsSourcePid",Instance)!.SetValue(pip,pid);
+            typeof(PipWindow).GetField("_source",Instance)!.SetValue(pip,Fixture.Root);
+            using var menu=pip.BuildContextMenu();
+            foreach(bool enabled in new[]{false,true})
+            {
+                settings.ShortsModeEnabled=enabled;
+                typeof(PipWindow).GetMethod("PrepareContextMenu",Instance)!.Invoke(pip,new object[]{menu});
+                var item=menu.Items.OfType<ToolStripMenuItem>().Single(x=>x.Text=="쇼츠 모드");
+                Check(item.Enabled && item.Checked==enabled && menu.ShowCheckMargin,"Shorts toggle checkmark");
+            }
+            using var tray = (ContextMenuStrip)typeof(PipWindow).GetMethod("BuildTrayMenu",Instance)!.Invoke(pip,null)!;
+            for (int i = 0; i < 2; i++)
+            {
+                var opening = new System.ComponentModel.CancelEventArgs(true);
+                typeof(ContextMenuStrip).GetMethod("OnOpening",Instance)!.Invoke(tray,new object[]{opening});
+                var captions = tray.Items.OfType<ToolStripMenuItem>().Select(item => item.Text).ToArray();
+                Check(!opening.Cancel && captions.SequenceEqual(menu.Items.OfType<ToolStripMenuItem>().Select(item => item.Text))
+                    && captions.Contains("창 선택") && captions.Contains("영역 선택") && captions.Contains("웹툰 모드")
+                    && captions.Contains("YoutubePIP 종료"), "Tray menu refresh or exit missing");
+            }
+            var before=pip.Size;
+            typeof(PipWindow).GetMethod("OnMouseWheel",Instance)!.Invoke(pip,new object[]{new MouseEventArgs(MouseButtons.None,0,100,100,-120)});
+            Check(pip.Size==before,"Shorts mode resized PIP");
+            Check(Fixture.GetForegroundWindow()==foreground,"Test stole foreground");
+            Console.WriteLine("PASS: stale/disconnected target rejection, checked menu, no zoom, fixed startup.");
+        }
+        finally { Fixture.Destroy(); }
+    }
+
+    static void TestShortcuts()
+    {
+        var optionsType=App.GetType("YoutubePIP.Services.ShortcutOptions")!;
+        var keysType=App.GetType("YoutubePIP.Services.ShortcutKeys")!;
+        var serviceType=App.GetType("YoutubePIP.Services.GlobalShortcuts")!;
+        object Options(bool enabled,int next,int previous)=>Activator.CreateInstance(optionsType,enabled,next,previous)!;
+        string? Validate(bool enabled,int next,int previous)=>(string?)keysType.GetMethod("Validate",Static)!.Invoke(null,new[]{Options(enabled,next,previous)});
+        int next=(int)(Keys.Control|Keys.Alt|Keys.Shift|Keys.F22);
+        int previous=(int)(Keys.Control|Keys.Alt|Keys.Shift|Keys.F23);
+        Check(Validate(true,next,previous)==null && Validate(true,next,next)!=null && Validate(true,0,0)==null && Validate(false,0,0)==null,"Shortcut enabled/duplicate validation");
+        Check(Validate(true,(int)Keys.A,0)!=null && Validate(true,(int)(Keys.Control|Keys.F12),0)!=null,"Unsafe shortcut accepted");
+        using var service=(IDisposable)serviceType.GetConstructors(Instance).Single().Invoke(new object[]{Fixture.Root});
+        bool Apply(bool enabled,int n,int p,out string error){var args=new object[]{Options(enabled,n,p),""};var result=(bool)serviceType.GetMethod("TryApply",Instance)!.Invoke(service,args)!;error=(string)args[1];return result;}
+        Check(Apply(true,next,0,out var error),"Native shortcut registration failed: "+error);
+        IntPtr Packed(int key)=>new IntPtr(((key&(int)Keys.KeyCode)<<16)|7);
+        var directionArgs=new object[]{0x5941,Packed(next),0};
+        Check((bool)serviceType.GetMethod("TryGetDirection",Instance)!.Invoke(service,directionArgs)!&&(int)directionArgs[2]==-120,"Wrong next shortcut direction");
+        var start=new ProcessStartInfo(Environment.ProcessPath!){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true};
+        start.ArgumentList.Add("reserve");start.ArgumentList.Add(previous.ToString());
+        using(var reservation=Process.Start(start)!)
+        {
+            try {
+                Check(reservation.StandardOutput.ReadLine()=="READY","External shortcut reservation failed");
+                Check(!Apply(true,next,previous,out error)&&error.Length>0,"External shortcut collision was ignored");
+                directionArgs=new object[]{0x5941,Packed(next),0};
+                Check((bool)serviceType.GetMethod("TryGetDirection",Instance)!.Invoke(service,directionArgs)!,"Collision lost previous binding");
+            }
+            finally {reservation.StandardInput.WriteLine();if(!reservation.WaitForExit(5000))reservation.Kill();}
+        }
+        Check(Apply(true,next,previous,out error),"Shortcut registration did not recover after conflict: "+error);
+        Check(Apply(false,next,previous,out error),"Disable shortcuts failed");
+        directionArgs=new object[]{0x5941,Packed(next),0};
+        Check(!(bool)serviceType.GetMethod("TryGetDirection",Instance)!.Invoke(service,directionArgs)!,"Disabled shortcut remained active");
+        var settings=new AppSettings{ShortsNextShortcut=next,ShortsPreviousShortcut=previous};
+        using var dialog = new NewSettingsDialog(settings, new YoutubePIP.Services.SettingsStore(System.IO.Path.Combine(AppContext.BaseDirectory, "dialog-test.json")));
+        var draft = (AppSettings)typeof(NewSettingsDialog).GetField("_draft",Instance)!.GetValue(dialog)!;
+        var popupType = App.GetType("YoutubePIP.Windows.NewSettingsPopup")!;
+        using var popup = (Form)Activator.CreateInstance(popupType,Instance,null,new object[]{"단축키 설정"},null)!;
+        popupType.GetMethod("AddShortcuts",Instance)!.Invoke(popup,new object[]{draft});
+        var content = (TableLayoutPanel)popupType.GetField("_content",Instance)!.GetValue(popup)!;
+        var nextButton = content.Controls.OfType<TableLayoutPanel>().SelectMany(row => row.Controls.OfType<Button>()).Single(c => c.AccessibleName == "쇼츠 다음 영상 단축키");
+        popupType.GetField("_shortcutProperty",Instance)!.SetValue(popup,nameof(AppSettings.ShortsNextShortcut));
+        popupType.GetField("_shortcutButton",Instance)!.SetValue(popup,nextButton);
+        var message = Message.Create(IntPtr.Zero,0x100,IntPtr.Zero,IntPtr.Zero);
+        popupType.GetMethod("ProcessCmdKey",Instance)!.Invoke(popup,new object[]{message,Keys.Control|Keys.Shift|Keys.PageDown});
+        Check(draft.ShortsNextShortcut==(int)(Keys.Control|Keys.Shift|Keys.PageDown) && settings.ShortsNextShortcut==next,"Unsaved shortcut isolation");
+        RenderSettings(popup,"shortcut-settings.png");
+        RenderSettings(dialog,"pip-settings.png");
+        Console.WriteLine("PASS: global shortcut registration, external conflict rollback, disable, unsaved UI isolation and settings renders.");
+    }
+
+    static void RenderSettings(Form form,string filename)
+    {
+        using var host=new NoActivateRenderHost{ClientSize=form.Size,ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,Location=new Point(-20000,-20000)};
+        form.TopLevel=false;form.Location=Point.Empty;host.Controls.Add(form);form.Show();host.Show();Application.DoEvents();
+        using var image=new Bitmap(form.Width,form.Height);
+        form.DrawToBitmap(image,new Rectangle(Point.Empty,form.Size));
+        image.Save(Path.Combine(AppContext.BaseDirectory,filename));
+        form.Hide();host.Controls.Remove(form);host.Close();
+    }
+
+    static void TestBackgroundInvocation(Type navigation, Type contextType)
+    {
+        IntPtr foreground=Fixture.GetForegroundWindow();
+        var window=new System.Windows.Window { Title="YoutubePIP synthetic Shorts document", Width=420,Height=300,ShowActivated=false,ShowInTaskbar=false,WindowStartupLocation=System.Windows.WindowStartupLocation.Manual };
+        var area=Screen.PrimaryScreen!.WorkingArea;
+        window.Left=area.Right-440;window.Top=area.Bottom-320;
+        var document=new System.Windows.Documents.FlowDocument();
+        var viewer=new System.Windows.Controls.FlowDocumentScrollViewer{Document=document,Focusable=false};
+        var next=new System.Windows.Controls.Button{Content="Next video",Width=120,Height=35,Focusable=false};
+        var previous=new System.Windows.Controls.Button{Content="Previous video",Width=120,Height=35,Focusable=false};
+        int nextCount=0,previousCount=0;
+        next.Click+=(_,_)=>nextCount++;previous.Click+=(_,_)=>previousCount++;
+        document.Blocks.Add(new System.Windows.Documents.BlockUIContainer(next));
+        document.Blocks.Add(new System.Windows.Documents.BlockUIContainer(previous));
+        window.Content=viewer;window.Show();Application.DoEvents();
+        var handle=new System.Windows.Interop.WindowInteropHelper(window).Handle;
+
+        try
+        {
+            // WPF may activate its first window during creation despite ShowActivated=false.
+            // Establish the original foreground before invoking either UIA worker.
+            if (Fixture.GetForegroundWindow() == handle && foreground != IntPtr.Zero)
+            {
+                Fixture.SetForegroundWindow(foreground);
+                Application.DoEvents();
+            }
+            Check(foreground != IntPtr.Zero && foreground != handle && Fixture.GetForegroundWindow() == foreground,
+                "Could not establish an inactive test document");
+            foreach(int delta in new[]{-120,120})
+            {
+                var start=new ProcessStartInfo(Environment.ProcessPath!) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
+                foreach(var argument in new[]{"invoke",handle.ToInt64().ToString(),Environment.ProcessId.ToString(),delta.ToString()})start.ArgumentList.Add(argument);
+                using var worker=Process.Start(start)!;
+                var watch=Stopwatch.StartNew();
+                while(!worker.HasExited && watch.ElapsedMilliseconds<15000){
+                    var frame=new System.Windows.Threading.DispatcherFrame();
+                    System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(()=>frame.Continue=false));
+                    System.Windows.Threading.Dispatcher.PushFrame(frame);
+                    Application.DoEvents();Thread.Sleep(5);
+                }
+                if(!worker.HasExited){worker.Kill();throw new Exception("Background UIA client timed out");}
+                Check(Fixture.GetForegroundWindow() == foreground, $"Foreground changed after navigation {delta}");
+                Check(worker.ExitCode==0,"Background accessibility invoke failed: "+worker.StandardOutput.ReadToEnd()+worker.StandardError.ReadToEnd());
+            }
+            var settle=Stopwatch.StartNew();
+            while(settle.ElapsedMilliseconds<250){var frame=new System.Windows.Threading.DispatcherFrame();System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(()=>frame.Continue=false));System.Windows.Threading.Dispatcher.PushFrame(frame);Application.DoEvents();}
+            Check(nextCount==1 && previousCount==1,$"Wrong background navigation action: next={nextCount}, previous={previousCount}");
+            Check(Fixture.GetForegroundWindow()==foreground,$"Accessibility navigation stole foreground: {foreground:X} -> {Fixture.GetForegroundWindow():X}");
+            Console.WriteLine("PASS: background UIA next/previous invoked, foreground unchanged.");
+        }
+        finally {window.Close();}
+    }
+}
+
+internal sealed class NoActivateRenderHost : Form
+{
+    protected override bool ShowWithoutActivation=>true;
+    protected override CreateParams CreateParams {get{var cp=base.CreateParams;cp.ExStyle|=0x08000080;return cp;}}
+}
+
+internal static class Fixture
+{
+    [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr hwnd);
+    internal static IntPtr Root, Child;
+    internal static int Wheels, Delta, X, Y;
+    delegate IntPtr Proc(IntPtr h,uint m,IntPtr w,IntPtr l);
+    static readonly Proc Callback=WindowProc;
+    static IntPtr WindowProc(IntPtr h,uint m,IntPtr w,IntPtr l)
+    {
+        if(m==0x020A){Wheels++;Delta=(short)(w.ToInt64()>>16);X=(short)l.ToInt64();Y=(short)(l.ToInt64()>>16);return IntPtr.Zero;}
+        return DefWindowProc(h,m,w,l);
+    }
+    internal static void Create()
+    {
+        var module=GetModuleHandle(null);
+        foreach(var name in new[]{"YoutubePIPShortsTestRoot","Chrome_RenderWidgetHostHWND"})
+        { var wc=new WNDCLASS{Proc=Marshal.GetFunctionPointerForDelegate(Callback),Instance=module,ClassName=name};if(RegisterClass(ref wc)==0)throw new System.ComponentModel.Win32Exception(); }
+        Root=CreateWindowEx(0x08000080,"YoutubePIPShortsTestRoot","YoutubePIP isolated test",0x10CF0000,-20000,-20000,600,400,IntPtr.Zero,IntPtr.Zero,module,IntPtr.Zero);
+        Child=CreateWindowEx(0,"Chrome_RenderWidgetHostHWND","",0x50000000,10,20,500,300,Root,IntPtr.Zero,module,IntPtr.Zero);
+        if(Root==IntPtr.Zero||Child==IntPtr.Zero)throw new System.ComponentModel.Win32Exception();Pump();
+    }
+    internal static void Pump(){while(PeekMessage(out var m,IntPtr.Zero,0,0,1)){TranslateMessage(ref m);DispatchMessage(ref m);}}
+    internal static void Destroy(){if(Root!=IntPtr.Zero)DestroyWindow(Root);Root=Child=IntPtr.Zero;}
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]struct WNDCLASS{public uint Style;public IntPtr Proc;public int CbClass,CbWindow;public IntPtr Instance,Icon,Cursor,Background;public string? MenuName;public string ClassName;}
+    [StructLayout(LayoutKind.Sequential)]struct MSG{public IntPtr Hwnd;public uint Message;public UIntPtr WParam;public IntPtr LParam;public uint Time;public int X,Y;public uint Private;}
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]static extern IntPtr GetModuleHandle(string? name);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]static extern ushort RegisterClass(ref WNDCLASS wc);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]static extern IntPtr CreateWindowEx(uint ex,string cls,string title,uint style,int x,int y,int w,int h,IntPtr parent,IntPtr menu,IntPtr instance,IntPtr param);
+    [DllImport("user32.dll")]static extern IntPtr DefWindowProc(IntPtr h,uint m,IntPtr w,IntPtr l);
+    [DllImport("user32.dll")]static extern bool DestroyWindow(IntPtr h);
+    [DllImport("user32.dll")]internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]static extern bool PeekMessage(out MSG m,IntPtr h,uint min,uint max,uint flags);
+    [DllImport("user32.dll")]static extern bool TranslateMessage(ref MSG m);
+    [DllImport("user32.dll")]static extern IntPtr DispatchMessage(ref MSG m);
+}

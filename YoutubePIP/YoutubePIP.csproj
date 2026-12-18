@@ -1,0 +1,34 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>YoutubePIPv3</AssemblyName>
+    <Version>3.1.2</Version>
+    <AssemblyVersion>3.1.2.0</AssemblyVersion>
+    <FileVersion>3.1.2.0</FileVersion>
+    <InformationalVersion>3.1.2</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Product>YoutubePIP</Product>
+    <Title>YoutubePIP</Title>
+    <Description>YoutubePIP 창 복제 및 PIP 뷰어</Description>
+    <RootNamespace>YoutubePIP</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\app.ico" LogicalName="YoutubePIP.app.ico" />
+  </ItemGroup>
+  <!-- Normal Release builds sign their apphost; single-file publish signs only the final bundle. -->
+  <Target Name="SignReleaseExecutable" AfterTargets="Build"
+          Condition="'$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(PublishSingleFile)' != 'true' and '$(UseAppHost)' != 'false'">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\sign-release.ps1&quot; -FilePath &quot;$(TargetDir)$(AssemblyName).exe&quot;" />
+  </Target>
+  <Target Name="SignPublishedReleaseExecutable" AfterTargets="Publish"
+          Condition="'$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(UseAppHost)' != 'false'">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\sign-release.ps1&quot; -FilePath &quot;$(PublishDir)$(AssemblyName).exe&quot;" />
+  </Target>
+</Project>

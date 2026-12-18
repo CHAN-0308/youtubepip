@@ -1,0 +1,45 @@
+﻿using System.Text.Json;
+using System.IO;
+using System.Reflection;
+using YoutubePIP.Models;
+using YoutubePIP.Services;
+class Program
+{
+    static void Check(bool value,string message){if(!value)throw new Exception(message);Console.WriteLine("PASS "+message);}
+    static int Main()
+    {
+        try
+        {
+            var assembly=typeof(AppSettings).Assembly;
+            Check(assembly.GetName().Name=="YoutubePIPv3","assembly renamed");
+            Check(assembly.GetTypes().All(t=>t.Namespace is null || !t.Namespace.StartsWith("YTHelp")),"all application namespaces renamed");
+            Check(assembly.GetCustomAttribute<AssemblyProductAttribute>()?.Product=="YoutubePIP","product metadata renamed");
+            Check(assembly.GetManifestResourceNames().Contains("YoutubePIP.app.ico"),"application icon resource renamed");
+            var root = Path.Combine(AppContext.BaseDirectory,"migration-fixture-"+Guid.NewGuid().ToString("N"));
+            var old = Path.Combine(root,"previous");
+            var current = Path.Combine(root,"current");
+            Directory.CreateDirectory(old);
+            const string json = """{"PipX":-700,"PipY":122,"OpacityPercent":80,"ClockUse12Hour":true,"HideWindowShortcut":131144,"PositionLocked":true,"LegacyOption":{"enabled":true},"OldPath":"missing"}""";
+            var original = Path.Combine(old,"settings.json");
+            File.WriteAllText(original,json);
+            File.WriteAllText(Path.Combine(old,"unrelated.data"),"untouched");
+            string target = AppDataMigration.ReadableSettings(old,current);
+            Check(target==Path.Combine(current,"settings.json") && File.ReadAllText(target)==json,"existing settings copied");
+            Check(Directory.GetFileSystemEntries(current).Length==1 && File.ReadAllText(original)==json,"only settings copied and previous data preserved");
+            var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(target))!;
+            Check(settings.PipX==-700 && settings.PipY==122 && settings.OpacityPercent==80 && settings.ClockUse12Hour &&
+                  settings.HideWindowShortcut==131144 && settings.PositionLocked, "PIP settings survive unknown legacy fields");
+            var saved = JsonSerializer.Serialize(settings);
+            Check(!saved.Contains("LegacyOption") && !saved.Contains("OldPath"),"obsolete fields omitted when saved");
+            File.WriteAllText(target,saved);
+            Check(File.ReadAllText(AppDataMigration.ReadableSettings(old,current))==saved,"new settings take precedence");
+            File.Move(target, target + ".bak");
+            Check(!File.Exists(AppDataMigration.ReadableSettings(old,current)) && File.ReadAllText(target + ".bak")==saved,
+                "local backup takes priority over legacy migration");
+            var absent = Path.Combine(root,"absent");
+            Check(!File.Exists(AppDataMigration.ReadableSettings(absent,Path.Combine(root,"fresh"))),"fresh install needs no previous files");
+            return 0;
+        }
+        catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+    }
+}

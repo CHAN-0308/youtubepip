@@ -1,0 +1,13 @@
+﻿**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+**/publish*/
+*.pending
+*.pfx
+*.p12
+*.key
+# Only the signed, standalone root executable is shipped.
+/*.exe
+!/YoutubePIPv3.exe

@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="294" viewBox="0 0 960 294" role="img" aria-labelledby="title">
+  <title id="title">브라우저에서 선택한 영상 영역을 필기 창 위에 작게 띄운 예시</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#6657b6"/><stop offset=".44" stop-color="#fd8891"/><stop offset=".7" stop-color="#ffce91"/>
+    </linearGradient>
+    <linearGradient id="lake" x2="0" y2="1">
+      <stop stop-color="#f39894"/><stop offset="1" stop-color="#6456ad"/>
+    </linearGradient>
+    <g id="scene">
+      <path fill="url(#sky)" d="M0 0h256v144H0z"/>
+      <circle fill="#fff0b3" cx="158" cy="75" r="26"/>
+      <path fill="#b16394" d="M0 68 32 49 51 65 74 52 118 84 148 92 186 76 198 79 235 46 256 65V100H0Z"/>
+      <path fill="#624885" d="M0 44 35 64 56 66 92 86 124 96 163 96 183 86 203 84 256 55V103H0Z"/>
+      <path fill="#38396c" d="M0 70 48 89 104 98 165 99 222 85 256 73V108H0Z"/>
+      <path fill="url(#lake)" d="M0 99h256v45H0z"/>
+      <path stroke="#ffd19d" stroke-width="2" stroke-linecap="round" d="M139 101h37m-30 4h24m-29 5h18m6 3h8m-20 5h12m-18 6h8"/>
+      <path fill="#22264f" d="M0 88 33 101 83 111 51 115 0 131ZM256 96 222 111 185 119 220 123 124 144H256Z"/>
+      <path fill="none" stroke="#392e65" stroke-width="1.6" d="M93 36q5 0 8 4 1-4 7-6m-31 9q4 0 6 3 2-3 5-4"/>
+    </g>
+    <g id="window">
+      <rect y="5" width="384" height="230" rx="13" fill="#223057" opacity=".1"/>
+      <rect width="384" height="230" rx="13" fill="white" stroke="#d5dcea"/>
+      <path stroke="#e7ebf3" d="M0 32h384"/>
+      <circle cx="18" cy="16" r="4" fill="#ff385c"/>
+      <circle cx="32" cy="16" r="4" fill="#ffbc6b"/>
+      <circle cx="46" cy="16" r="4" fill="#50c8af"/>
+    </g>
+  </defs>
+  <rect width="960" height="294" rx="18" fill="#eef2fa"/>
+  <g transform="translate(38 30)">
+    <use xlink:href="#window"/>
+    <rect x="86" y="9" width="236" height="14" rx="7" fill="#edf1f8"/>
+    <use xlink:href="#scene" x="18" y="50"/>
+    <path stroke="#ff385c" stroke-width="2" stroke-dasharray="6 4" fill="none" d="M14 46h264v152H14z"/>
+    <path stroke="#ff385c" stroke-width="4" fill="none" d="M14 59V46h13m238 0h13v13m0 126v13h-13m-238 0H14v-13"/>
+    <path stroke="#bdc8da" stroke-width="7" stroke-linecap="round" d="M19 213h147"/>
+    <g fill="#dfe6f2">
+      <rect x="294" y="48" width="74" height="42" rx="5"/>
+      <rect x="294" y="101" width="74" height="42" rx="5"/>
+      <rect x="294" y="154" width="74" height="42" rx="5"/>
+    </g>
+  </g>
+  <path stroke="#ff385c" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M454 146h48m-16-16 16 16-16 16"/>
+  <g transform="translate(538 30)">
+    <use xlink:href="#window"/>
+    <path stroke="#364361" stroke-width="11" stroke-linecap="round" d="M31 65h93"/>
+    <path stroke="#c6d1e4" stroke-width="6" stroke-linecap="round" d="M29 90h262M29 107h206M29 124h235M29 156h170M29 173h118M29 190h135"/>
+    <path stroke="#ff9daf" stroke-width="6" stroke-linecap="round" d="M29 107h64"/>
+    <g transform="translate(176 101)">
+      <rect x="-7" y="-4" width="206" height="142" rx="8" fill="#142042" opacity=".12"/>
+      <rect x="-2" y="-2" width="196" height="132" rx="3" fill="#202535"/>
+      <use xlink:href="#scene" transform="scale(.75)"/>
+      <text x="9" y="123" fill="white" font-family="Segoe UI, sans-serif" font-size="11">18:30</text>
+      <circle cx="180" cy="118" r="4.5" fill="none" stroke="white" stroke-width="2"/>
+      <circle cx="180" cy="118" r="6" fill="none" stroke="white" stroke-width="2" stroke-dasharray="2.36 2.36"/>
+    </g>
+  </g>
+</svg>

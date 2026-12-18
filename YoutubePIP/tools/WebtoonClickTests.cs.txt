@@ -1,0 +1,125 @@
+﻿using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using YoutubePIP.Services;
+
+namespace YoutubePIP.Native
+{
+    internal static class NativeMethods
+    {
+        [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr h);
+    }
+}
+namespace YoutubePIP.Services
+{
+    internal static class ShortsWheelTrace { internal static void Write(string text) => Console.WriteLine(text); }
+}
+class Fixture : Form
+{
+    readonly WebtoonClickRouter router = new();
+    public int Delivered;
+    public bool EnabledMode = true;
+    public Fixture() { ShowInTaskbar = false; }
+    protected override void WndProc(ref Message message)
+    {
+        if (router.TryHandle(ref message, p => EnabledMode && new Rectangle(10,10,180,100).Contains(PointToClient(p)), (_, _) => Delivered++)) return;
+        base.WndProc(ref message);
+    }
+}
+class Program
+{
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr GetFocus();
+    static IntPtr Position(int x,int y) => new(x | (y << 16));
+    static void Check(bool value,string text) { if(!value) throw new Exception(text); Console.WriteLine("PASS "+text); }
+    static void TestRestore()
+    {
+        IntPtr original=new(11),pip=new(12),browser=new(13),other=new(14);
+        IntPtr current=browser; int activations=0; bool valid=true,allowed=true;
+        var delays=new List<int>();
+        using(var restore=new WebtoonFocusRestore(()=>current,_=>valid,h=>{Check(h==original,"restore target is pre-click foreground");activations++;return true;},d=>{delays.Add(d);return Task.CompletedTask;}))
+        {
+            restore.RestoreAsync(original,pip,browser,()=>allowed).GetAwaiter().GetResult();
+            Check(activations==1,"browser activation triggers one restore attempt");
+            current=pip;restore.RestoreAsync(original,pip,browser,()=>allowed).GetAwaiter().GetResult();
+            Check(activations==2,"PIP activation triggers restore attempt");
+            current=original;restore.RestoreAsync(original,pip,browser,()=>allowed).GetAwaiter().GetResult();
+            current=other;restore.RestoreAsync(original,pip,browser,()=>allowed).GetAwaiter().GetResult();
+            Check(activations==2,"original or unrelated foreground is left alone");
+            current=browser;valid=false;restore.RestoreAsync(original,pip,browser,()=>allowed).GetAwaiter().GetResult();valid=true;
+            allowed=false;restore.RestoreAsync(original,pip,browser,()=>allowed).GetAwaiter().GetResult();allowed=true;
+            restore.RestoreAsync(IntPtr.Zero,pip,browser,()=>allowed).GetAwaiter().GetResult();
+            Check(activations==2,"invalid original and changed mode/source skip restoration");
+            Check(delays.All(d=>d>=10&&d<=30),"scheduled delays stay within inclusive 10..30ms");
+        }
+        current=IntPtr.Zero;int zeroPopups=0;
+        using(var zero=new WebtoonFocusRestore(()=>current,_=>true,_=>{zeroPopups++;current=original;return true;},_=>Task.CompletedTask))
+            zero.RestoreAsync(original,pip,browser,()=>true).GetAwaiter().GetResult();
+        Check(zeroPopups==1 && current==original,"zero foreground explicitly pops up the saved original window");
+        current=original;int ticks=0,latePopups=0;
+        using(var late=new WebtoonFocusRestore(()=>current,_=>true,_=>{latePopups++;current=original;return true;},_=>{if(++ticks==3)current=browser;return Task.CompletedTask;}))
+            late.RestoreAsync(original,pip,browser,()=>true).GetAwaiter().GetResult();
+        Check(latePopups==1 && current==original,"late asynchronous activation is observed and restored");
+        var gate=new TaskCompletionSource();int pendingActivations=0;
+        var pending=new WebtoonFocusRestore(()=>browser,_=>true,_=>{pendingActivations++;return false;},_=>gate.Task);
+        var old=pending.RestoreAsync(original,pip,browser,()=>true);
+        var latest=pending.RestoreAsync(original,pip,browser,()=>true);
+        gate.SetResult();Task.WhenAll(old,latest).GetAwaiter().GetResult();
+        Check(pendingActivations==1,"new click supersedes old request and failed activation is not retried");
+        pending.Dispose();
+        gate=new TaskCompletionSource();pendingActivations=0;
+        pending=new WebtoonFocusRestore(()=>browser,_=>true,_=>{pendingActivations++;return true;},_=>gate.Task);
+        var closing=pending.RestoreAsync(original,pip,browser,()=>true);pending.Dispose();gate.SetResult();closing.GetAwaiter().GetResult();
+        Check(pendingActivations==0,"closing cancels pending restore");
+    }
+    [STAThread] static int Main()
+    {
+        try
+        {
+            IntPtr game=new(21),pipHandle=new(22),browserHandle=new(23);
+            bool gameExists=true;
+            using(var history=new WebtoonForegroundHistory(h=>gameExists && h==game))
+            {
+                history.Observe(game);history.Observe(pipHandle);history.Observe(browserHandle);history.Observe(pipHandle);
+                Check(history.Resolve(pipHandle)==game,"game -> PIP -> browser -> PIP preserves original game");
+                Check(history.Resolve(IntPtr.Zero)==game,"zero foreground during activation uses previous external window");
+                gameExists=false;
+                Check(history.Resolve(pipHandle)==IntPtr.Zero,"closed original window is discarded");
+            }
+            TestRestore();
+            using var pip = new Fixture { Text="Webtoon click test", ClientSize=new Size(240,180), StartPosition=FormStartPosition.Manual, Location=new Point(10,10) };
+            using var active = new Form { Text="Focus keeper test", ShowInTaskbar=false, StartPosition=FormStartPosition.Manual, Location=new Point(300,10) };
+            pip.Show(); active.Show(); active.Activate(); Application.DoEvents();
+            var foreground=YoutubePIP.Native.NativeMethods.GetForegroundWindow();
+            Check(foreground!=IntPtr.Zero && foreground!=pip.Handle,"existing foreground is not the PIP fixture");
+            var keyboardFocus=GetFocus();
+            SendMessage(pip.Handle,0x0201,new IntPtr(1),Position(40,40));
+            Check(YoutubePIP.Native.NativeMethods.GetForegroundWindow()==foreground,"down preserves foreground");
+            Check(GetFocus()==keyboardFocus,"down preserves keyboard focus");
+            SendMessage(pip.Handle,0x0202,IntPtr.Zero,Position(40,40));
+            Check(pip.Delivered==1,"one release delivers one click");
+            Check(YoutubePIP.Native.NativeMethods.GetForegroundWindow()==foreground,"up preserves foreground");
+            Check(GetFocus()==keyboardFocus,"up preserves keyboard focus");
+            SendMessage(pip.Handle,0x0202,IntPtr.Zero,Position(40,40));
+            Check(pip.Delivered==1,"unpaired release ignored");
+            SendMessage(pip.Handle,0x0201,new IntPtr(1),Position(40,40));
+            SendMessage(pip.Handle,0x0202,IntPtr.Zero,Position(220,140));
+            Check(pip.Delivered==1,"release outside video cancels click");
+            SendMessage(pip.Handle,0x0201,new IntPtr(1),Position(40,40));
+            pip.EnabledMode=false;
+            SendMessage(pip.Handle,0x0202,IntPtr.Zero,Position(40,40));
+            Check(pip.Delivered==1,"mode change cancels delivery");
+            pip.EnabledMode=true;
+            SendMessage(pip.Handle,0x0201,new IntPtr(1),Position(40,40));
+            SendMessage(pip.Handle,0x0215,IntPtr.Zero,active.Handle);
+            SendMessage(pip.Handle,0x0202,IntPtr.Zero,Position(40,40));
+            Check(pip.Delivered==1,"capture loss cancels delivery");
+            Check(YoutubePIP.Native.NativeMethods.GetForegroundWindow()==foreground,"cancel paths preserve foreground");
+            return 0;
+        }
+        catch(Exception ex) {Console.Error.WriteLine(ex);return 1;}
+    }
+}

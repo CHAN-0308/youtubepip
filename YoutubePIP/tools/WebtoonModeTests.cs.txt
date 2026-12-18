@@ -1,0 +1,88 @@
+﻿using System.Diagnostics;
+using System.Drawing;
+using System.Reflection;
+using System.Linq.Expressions;
+using System.Windows.Forms;
+using YoutubePIP.Models;
+using YoutubePIP.Windows;
+using Wpf=System.Windows;
+using Controls=System.Windows.Controls;
+
+class WebtoonTests
+{
+    static readonly Assembly App=typeof(AppSettings).Assembly;
+    const BindingFlags Hidden=BindingFlags.NonPublic|BindingFlags.Instance;
+    static void Check(bool value,string message){if(!value)throw new Exception(message);Console.WriteLine("PASS "+message);}
+    [STAThread]static int Main(string[] args)
+    {
+        Console.OutputEncoding=System.Text.Encoding.UTF8;Console.Error.WriteLine("webtoon test started");
+        try
+        {
+            if(args.Length>0)
+            {
+                App.GetType("YoutubePIP.Native.BackgroundAutomation")!.GetField("ScrollDiagnostic",BindingFlags.NonPublic|BindingFlags.Static)!.SetValue(null,(Action<string>)(message=>Console.Error.WriteLine(message)));
+                var type=App.GetType("YoutubePIP.Services.ShortsWheelContext")!;
+                var context=Activator.CreateInstance(type,new IntPtr(long.Parse(args[0])),uint.Parse(args[1]),new Rectangle(0,0,420,300),new Rectangle(0,0,420,300),1L,true)!;
+                var task=Task.Run(()=>(string)App.GetType("YoutubePIP.Services.WebtoonNavigation")!.GetMethod("Scroll",BindingFlags.NonPublic|BindingFlags.Static)!.Invoke(null,new object[]{context,int.Parse(args[2]),CancellationToken.None,null!})!);
+                Console.WriteLine(task.GetAwaiter().GetResult());return task.Result.Length==0?0:1;
+            }
+            var settings=new AppSettings();Check(typeof(AppSettings).GetProperty("WebtoonDownShortcut") is null,"webtoon keyboard shortcuts removed");
+            using(var dialog=new NewSettingsDialog(settings, new YoutubePIP.Services.SettingsStore(System.IO.Path.Combine(AppContext.BaseDirectory, "dialog-test.json"))))
+            {
+                Check(Descendants(dialog).Any(c=>c.AccessibleName=="단축키 설정"),"shortcuts in PIP settings");
+            }
+            var popupType=App.GetType("YoutubePIP.Windows.NewSettingsPopup")!;
+            using(var popup=(Form)Activator.CreateInstance(popupType,Hidden,null,new object[]{"웹툰 단축키"},null)!)
+            {
+                popupType.GetMethod("AddShortcuts",Hidden)!.Invoke(popup,new object[]{settings});
+                popupType.GetField("_shortcutProperty",Hidden)!.SetValue(popup,"ShortsNextShortcut");
+                popupType.GetField("_shortcutButton",Hidden)!.SetValue(popup,Descendants(popup).OfType<Button>().Single(b=>b.AccessibleName=="쇼츠 다음 영상 단축키"));
+                var msg=Message.Create(IntPtr.Zero,0x100,IntPtr.Zero,IntPtr.Zero);
+                popupType.GetMethod("ProcessCmdKey",Hidden)!.Invoke(popup,new object[]{msg,Keys.Control|Keys.Shift|Keys.Down});
+                Check(settings.ShortsNextShortcut==(int)(Keys.Control|Keys.Shift|Keys.Down),"shortcut capture updates draft");
+            }
+            var window=new Wpf.Window{Title="YoutubePIP local webtoon test",Width=420,Height=300,ShowActivated=false,ShowInTaskbar=false};
+            var area=Screen.PrimaryScreen!.WorkingArea;window.Left=area.Right-440;window.Top=area.Bottom-320;
+            var panel=new Controls.StackPanel();for(int i=0;i<50;i++)panel.Children.Add(new Controls.TextBlock{Text="Panel "+i,Height=80});
+            var viewer=new Controls.ScrollViewer{Content=panel,VerticalScrollBarVisibility=Controls.ScrollBarVisibility.Visible};window.Content=viewer;window.Show();Pump(200);
+            var handle=new System.Windows.Interop.WindowInteropHelper(window).Handle;
+            try
+            {
+                double before=viewer.VerticalOffset;var offsets=new List<double>();
+                viewer.ScrollChanged+=(_,e)=>{if(e.VerticalChange!=0)offsets.Add(viewer.VerticalOffset);};
+                Worker(handle,-120);Pump(100);double down=viewer.VerticalOffset;Check(down>before,"scroll down changes actual viewer offset");
+                Check(!System.Windows.SystemParameters.ClientAreaAnimation||offsets.Count>=3,"smooth scroll has intermediate positions");
+                Worker(handle,120);Pump(100);Check(viewer.VerticalOffset<down,"scroll up changes actual viewer offset");
+                var contextType=App.GetType("YoutubePIP.Services.ShortsWheelContext")!;
+                var context=Activator.CreateInstance(contextType,handle,(uint)Environment.ProcessId,new Rectangle(0,0,420,300),new Rectangle(0,0,420,300),1L,true)!;
+                var callbackType=typeof(Func<,>).MakeGenericType(typeof(Point),contextType);
+                var parameter=Expression.Parameter(typeof(Point));var callback=Expression.Lambda(callbackType,Expression.Constant(context,contextType),parameter).Compile();
+                var routing=App.GetType("YoutubePIP.Services.ShortsWheelController")!;
+                using var controller=(IDisposable)routing.GetConstructors(Hidden).Single().Invoke(new object[]{handle,callback});
+                var navigate=routing.GetMethod("Navigate",Hidden)!;double startOffset=viewer.VerticalOffset;
+                navigate.Invoke(controller,new object[]{context,-30});Pump(1200);routing.GetMethod("ProcessPending",Hidden)!.Invoke(controller,null);Pump(300);
+                Check(viewer.VerticalOffset>startOffset,"partial wheel input scrolls without waiting for a full notch");
+                for(int i=0;i<4;i++)navigate.Invoke(controller,new object[]{context,-30});
+                Pump(700);routing.GetMethod("ProcessPending",Hidden)!.Invoke(controller,null);Pump(400);
+                Check(viewer.VerticalOffset>startOffset,"four partial wheel events produce real scrolling");
+                startOffset=viewer.VerticalOffset;
+                navigate.Invoke(controller,new object[]{context,-120});navigate.Invoke(controller,new object[]{context,-120});
+                Pump(600);routing.GetMethod("ProcessPending",Hidden)!.Invoke(controller,null);Pump(400);
+                Check(viewer.VerticalOffset>startOffset,"continuous wheel burst scrolls without Shorts debounce");
+            }
+            finally{window.Close();}
+            return 0;
+        }
+        catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+    }
+    static IEnumerable<Control> Descendants(Control c)=>c.Controls.Cast<Control>().SelectMany(x=>new[]{x}.Concat(Descendants(x)));
+    static void Pump(int milliseconds){var timer=Stopwatch.StartNew();while(timer.ElapsedMilliseconds<milliseconds){var frame=new System.Windows.Threading.DispatcherFrame();System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(()=>frame.Continue=false));System.Windows.Threading.Dispatcher.PushFrame(frame);Application.DoEvents();Thread.Sleep(5);}}
+    static void Worker(IntPtr handle,int delta)
+    {
+        var start=new ProcessStartInfo(Environment.ProcessPath!){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=System.Text.Encoding.UTF8,StandardErrorEncoding=System.Text.Encoding.UTF8};
+        foreach(string arg in new[]{handle.ToInt64().ToString(),Environment.ProcessId.ToString(),delta.ToString()})start.ArgumentList.Add(arg);
+        using var worker=Process.Start(start)!;var watch=Stopwatch.StartNew();while(!worker.HasExited&&watch.ElapsedMilliseconds<12000)Pump(15);
+        if(!worker.HasExited){worker.Kill();throw new Exception("UIA timeout");}
+        if(worker.ExitCode!=0)throw new Exception("Webtoon scroll failed: "+worker.StandardOutput.ReadToEnd()+worker.StandardError.ReadToEnd());
+    }
+}
