@@ -21,7 +21,6 @@ public sealed class PipWindow : Form
     private Rectangle _lastBounds;
     private long _displayedMinute = -1;
     private (Rectangle Source, Rectangle Destination)? _lastThumbnail;
-    private Point _thumbnailOffset;
     private uint _sourcePid;
     private ShortsWheelController? _shortsWheel;
     private GlobalShortcuts? _shortcuts;
@@ -499,7 +498,7 @@ public sealed class PipWindow : Form
             currentSource.Top + (int)Math.Round((selected.Top - video.Top) * currentSource.Height / (double)video.Height),
             Math.Max(1, (int)Math.Round(selected.Width * currentSource.Width / (double)video.Width)),
             Math.Max(1, (int)Math.Round(selected.Height * currentSource.Height / (double)video.Height)));
-        crop = Rectangle.Intersect(crop, new Rectangle(Point.Empty, fullSize));
+        crop = Rectangle.Intersect(crop, currentSource);
         if (crop.Width < 2 || crop.Height < 2) return;
         ApplyCrop(crop);
     }
@@ -704,12 +703,11 @@ public sealed class PipWindow : Form
         if (full.IsEmpty || _source == IntPtr.Zero) return full;
         // Thumbnail coordinates include invisible resize borders. Use the visible
         // DWM frame, expressed in that same source coordinate system.
-        if (!NativeMethods.GetWindowRect(_source, out var window) ||
-            NativeMethods.DwmGetWindowAttribute(_source, 9, out var visible, Marshal.SizeOf<NativeMethods.RECT>()) < 0)
-            return full;
-        var source = Rectangle.Intersect(full, Rectangle.FromLTRB(
-            visible.Left - window.Left, visible.Top - window.Top,
-            visible.Right - window.Left, visible.Bottom - window.Top));
+        if (!NativeMethods.GetWindowRect(_source, out var window)) return full;
+        var source = VideoRegion.VisibleFrame(_source);
+        source.Offset(-window.Left, -window.Top);
+        // A visible-size thumbnail already excludes the borders from its dimensions.
+        if (source.Size != full.Size) source = Rectangle.Intersect(full, source);
         if (source.Width < 32 || source.Height < 32) return full;
         // Windows 11 paints transparent rounded corners into the source image.
         // Trim its outer 8 logical pixels; changing the source window's own
@@ -798,12 +796,6 @@ public sealed class PipWindow : Form
             return;
         }
         _lastThumbnail = (source, destination);
-        _thumbnailOffset = Point.Empty;
-        if (_shortsSourcePid != 0 && NativeMethods.GetWindowRect(_source, out var window))
-        {
-            var frame = VideoRegion.ThumbnailBounds(_source, window, GetFullSourceSize());
-            _thumbnailOffset = new Point(frame.Left - window.Left, frame.Top - window.Top);
-        }
         UpdateBrowserCoordinates();
     }
 
@@ -813,9 +805,8 @@ public sealed class PipWindow : Form
         if (_shortsSourcePid == 0 || _lastThumbnail is not { } frame) return;
         var destination = frame.Destination;
         destination.Offset(PointToScreen(Point.Empty));
-        var inputRegion = frame.Source;
-        inputRegion.Offset(_thumbnailOffset);
-        _shortsContext = new ShortsWheelContext(_source, _shortsSourcePid, destination, inputRegion,
+        // rcSource and browser input are both relative to the outer window.
+        _shortsContext = new ShortsWheelContext(_source, _shortsSourcePid, destination, frame.Source,
             _sourceGeneration, _settings.WebtoonModeEnabled);
     }
 

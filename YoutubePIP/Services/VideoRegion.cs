@@ -11,21 +11,19 @@ internal static class VideoRegion
         new OrCondition(values.Select(value => (Condition)new PropertyCondition(property, value,
             PropertyConditionFlags.IgnoreCase)).ToArray());
 
-    internal static Rectangle ThumbnailBounds(IntPtr source, NativeMethods.RECT window, Size full)
+    internal static Rectangle VisibleFrame(IntPtr source)
     {
-        // On maximized browsers GetWindowRect may include an invisible resize margin
-        // while DWM streams only the visible frame. That is a translation, not scaling.
-        if ((window.Width != full.Width || window.Height != full.Height) &&
-            NativeMethods.DwmGetWindowAttribute(source, 9, out var frame, System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.RECT>()) == 0 &&
-            frame.Width == full.Width && frame.Height == full.Height)
+        if (NativeMethods.DwmGetWindowAttribute(source, 9, out var frame,
+            System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.RECT>()) == 0)
             return Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom);
-        return Rectangle.FromLTRB(window.Left, window.Top, window.Right, window.Bottom);
+        return Rectangle.Empty;
     }
 
     internal static Rectangle Find(IntPtr source, Size full)
     {
         if (!NativeMethods.GetWindowRect(source, out var rect) || NativeMethods.IsIconic(source)) return Rectangle.Empty;
-        var window = ThumbnailBounds(source, rect, full);
+        var window = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        var visible = VisibleFrame(source);
         var root = AutomationElement.FromHandle(source);
         var players = new OrCondition(
             Any(AutomationElement.AutomationIdProperty, "movie_player", "shorts-player", "player-container-id"),
@@ -69,7 +67,7 @@ internal static class VideoRegion
                 }
             }
         }
-        return Map(regions, window, full);
+        return Map(regions, window, full, visible);
     }
 
     private static Rectangle VisibleBounds(AutomationElement element, Rectangle window)
@@ -91,15 +89,24 @@ internal static class VideoRegion
                Math.Abs(a.Right - b.Right) <= tolerance && Math.Abs(a.Bottom - b.Bottom) <= tolerance;
     }
 
-    internal static Rectangle Map(IEnumerable<Rectangle> candidates, Rectangle window, Size full)
+    internal static Rectangle Map(IEnumerable<Rectangle> candidates, Rectangle window, Size full, Rectangle visible)
     {
         if (window.Width <= 0 || window.Height <= 0 || full.Width <= 0 || full.Height <= 0) return Rectangle.Empty;
-        var valid = candidates.Where(r => r.Width >= 120 && r.Height >= 90 && window.Contains(r))
+        // DwmQueryThumbnailSourceSize can report only the visible frame, but rcSource
+        // still starts at GetWindowRect, including the invisible resize borders.
+        bool visibleSize = full == visible.Size && window.Contains(visible);
+        var viewport = visibleSize ? visible : window;
+        var valid = candidates.Where(r => r.Width >= 120 && r.Height >= 90 && viewport.Contains(r))
             .Distinct().ToArray();
         if (valid.Length == 0) return Rectangle.Empty;
         var largest = valid.MaxBy(r => (long)r.Width * r.Height);
         var best = valid.First(r => SameFrame(r, largest));
         if (valid.Any(other => !best.Contains(other) && !SameFrame(best, other))) return Rectangle.Empty;
+        if (visibleSize || full == window.Size)
+        {
+            best.Offset(-window.Left, -window.Top);
+            return best;
+        }
         int X(int x) => (int)Math.Round((x - window.Left) * (double)full.Width / window.Width);
         int Y(int y) => (int)Math.Round((y - window.Top) * (double)full.Height / window.Height);
         return Rectangle.FromLTRB(X(best.Left), Y(best.Top), X(best.Right), Y(best.Bottom));

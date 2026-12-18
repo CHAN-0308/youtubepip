@@ -157,17 +157,29 @@ static class Tests
         var map = typeof(PipWindow).Assembly.GetType("YoutubePIP.Services.VideoRegion")!.GetMethod("Map", BindingFlags.Static | BindingFlags.NonPublic)!;
         var left = new Rectangle(-1520, 120, 640, 360);
         Rectangle Map(params Rectangle[] players) => (Rectangle)map.Invoke(null, new object[] { players,
-            new Rectangle(-1600, 0, 1600, 900), new Size(2000,1125) })!;
+            new Rectangle(-1600, 0, 1600, 900), new Size(2000,1125), Rectangle.Empty })!;
         Check(Map(left) == new Rectangle(100,150,800,450), "negative desktop and scaled thumbnail");
         Check(Map(left, new Rectangle(-700,120,640,360)).IsEmpty && Map(new Rectangle(-1650,120,640,360)).IsEmpty,
             "ambiguous and clipped players rejected");
         var frame = new Rectangle(29,229,1303,732);
         var video = new Rectangle(29,229,1302,733);
+        var outer = new Rectangle(-9,-9,1938,1038);
+        var visible = new Rectangle(0,0,1920,1020);
         Rectangle Whale(params Rectangle[] candidates) => (Rectangle)map.Invoke(null, new object[] { candidates,
-            new Rectangle(-9,-9,1938,1038), new Size(1938,1038) })!;
+            outer, visible.Size, visible })!;
         Check(Whale(frame,video) == new Rectangle(38,238,1303,732), "Whale player and video round to different sizes");
-        Check((Rectangle)map.Invoke(null, new object[]{new[]{frame,video}, new Rectangle(0,0,1920,1020), new Size(1920,1020)})! == frame,
-            "maximized visible frame preserves native pixels");
+        Check((Rectangle)map.Invoke(null, new object[]{new[]{frame,video}, outer, outer.Size, visible})! == Whale(frame),
+            "full-size and visible-size thumbnails use the same outer origin");
+        Check((Rectangle)map.Invoke(null, new object[]{new[]{frame}, visible, visible.Size, visible})! == frame,
+            "borderless player has no extra offset");
+        Check(Whale(visible) == new Rectangle(9,9,1920,1020), "right and bottom stay intact at full extent");
+        Check(Whale(new Rectangle(-2,10,640,360)).IsEmpty, "player in invisible margin is clipped");
+        Check((Rectangle)map.Invoke(null, new object[]{new[]{new Rectangle(60,225,801,451)},
+            new Rectangle(13,13,1376,1026), new Size(1360,1018), new Rectangle(21,13,1360,1018)})!
+            == new Rectangle(47,212,801,451), "restored Whale has only a left inset at the origin");
+        Check((Rectangle)map.Invoke(null, new object[]{new[]{new Rectangle(-1870,100,640,360)},
+            new Rectangle(-1932,-12,1944,1044), visible.Size, new Rectangle(-1920,0,1920,1020)})!
+            == new Rectangle(62,112,640,360), "different DPI and negative monitor origin");
         Check(Whale(frame, new Rectangle(30,228,1303,732)) == Whale(frame), "fractional DPI origin shift");
         Check(Whale(frame,video, new Rectangle(1360,229,400,225)).IsEmpty, "unrelated player remains ambiguous");
         Check(Whale(frame, new Rectangle(35,229,1303,732)).IsEmpty, "distinct overlapping frames rejected");
