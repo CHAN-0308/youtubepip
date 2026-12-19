@@ -9,6 +9,8 @@ namespace YoutubePIP.Services;
 public sealed class SettingsStore
 {
     private static readonly JsonSerializerOptions Format = new() { WriteIndented = true };
+    public static string DefaultPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "YoutubePIP", "settings.json");
     public string FilePath { get; }
     private string BackupPath => FilePath + ".bak";
     private string? _original;
@@ -18,7 +20,7 @@ public sealed class SettingsStore
 
     public SettingsStore(string filePath) => FilePath = Path.GetFullPath(filePath);
 
-    public AppSettings Load(string? legacyFallback = null)
+    public AppSettings Load()
     {
         _canSave = false;
         LoadNotice = null;
@@ -48,11 +50,6 @@ public sealed class SettingsStore
             {
                 LoadNotice = "설정 파일 손상으로 저장을 중지했습니다. 파일을 복구하고 다시 시작하세요.";
                 return new AppSettings();
-            }
-            else if (settings == null && legacyFallback != null && legacyFallback != FilePath)
-            {
-                settings = Parse(File.ReadAllText(legacyFallback)) ??
-                    throw new IOException("이전 설정을 읽을 수 없습니다.");
             }
             settings ??= new AppSettings();
 

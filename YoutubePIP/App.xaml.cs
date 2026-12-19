@@ -24,8 +24,8 @@ public partial class App : System.Windows.Application
         {
             if (args.ExceptionObject is Exception ex) CrashLogger.Record(ex, "프로세스 예외");
         };
-        var store = new SettingsStore(AppDataMigration.FilePath);
-        var settings = store.Load(AppDataMigration.ReadableSettings());
+        var store = new SettingsStore(SettingsStore.DefaultPath);
+        var settings = store.Load();
         using (var stream = typeof(App).Assembly.GetManifestResourceStream("YoutubePIP.app.ico")
             ?? throw new InvalidOperationException("앱 아이콘 리소스를 찾을 수 없습니다."))
         using (var icon = new System.Drawing.Icon(stream, 256, 256))
