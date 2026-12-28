@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
@@ -8,58 +8,52 @@ using YoutubePIP.Native;
 
 namespace YoutubePIP.Services;
 
-internal sealed record ShortsWheelContext(IntPtr Source, uint ProcessId, Rectangle VideoScreen, Rectangle SourceRegion, long Generation, bool Webtoon = false)
-{
-    public ShortsWheelContext(IntPtr source,uint processId,Rectangle videoScreen,Rectangle sourceRegion,long generation)
-        : this(source,processId,videoScreen,sourceRegion,generation,false) { }
-}
+internal sealed record ShortsWheelContext(IntPtr Source, uint ProcessId, Rectangle VideoScreen, Rectangle SourceRegion, long Generation);
 
-internal sealed class ShortsWheelAccumulator
-{
-    private int _remainder;
-    private long _lastSent = -1;
-    internal int Push(int delta, long milliseconds)
-    {
-        if (delta == 0) return 0;
-        if (Math.Sign(delta) != Math.Sign(_remainder)) _remainder = 0;
-        _remainder += delta;
-        if (Math.Abs(_remainder) < 120) return 0;
-        int result = Math.Sign(_remainder) * 120;
-        _remainder = 0;
-        // Shorts transitions animate; a fast wheel burst must not skip several videos.
-        if (_lastSent >= 0 && milliseconds - _lastSent < 450) return 0;
-        _lastSent = milliseconds;
-        return result;
-    }
-}
-
-// Only forwards wheel input over the PIP video to its selected Chromium browser.
-// Never activates a window, moves the cursor or uses SendInput.
+// One wheel path for every supported source. Video buttons are only used by
+// user-configured shortcuts and never by the mouse hook.
 internal sealed class ShortsWheelController : IDisposable
 {
     internal const int DispatchMessage = 0x8000 + 83;
     private const int MouseWheelMessage = 0x020A;
     private readonly IntPtr _host;
+    private readonly System.Windows.Forms.Control? _owner;
+    private BrowserThumbnailPreview? _preview;
     private readonly Func<Point, ShortsWheelContext?> _getContext;
-    private readonly Queue<PendingWheel> _pending = new();
+    private readonly Queue<PendingInput> _pending = new();
     private readonly HookProc _callback;
-    private ShortsWheelAccumulator _accumulator = new();
     private IntPtr _hook;
     private long _lastError;
     private long _lastHookTrace;
     private CancellationTokenSource _navigationCancel = new();
     private int _navigationBusy;
+    private bool _clickInProgress;
+    private int _deltaRemainder;
+    internal int Sensitivity { get; set; } = 100;
+    internal bool WorkerBusy => Volatile.Read(ref _navigationBusy) != 0;
+    internal Action? Scrolling { get; set; }
+
+    internal int ScaleDelta(int delta)
+    {
+        long amount = (long)delta * Math.Clamp(Sensitivity, 50, 200) + _deltaRemainder;
+        _deltaRemainder = (int)(amount % 100);
+        return (int)Math.Clamp(amount / 100, -short.MaxValue, short.MaxValue);
+    }
     private int _epoch;
-    private int _webtoonPending;
-    private ShortsWheelContext? _webtoonContext;
+    // Replace the queue on cancellation so an old worker can never drain the next source.
+    private ConcurrentQueue<PendingInput> _work = new();
     private readonly ConcurrentQueue<(int Epoch, string Error)> _feedback = new();
     private bool _disposed;
-    private readonly record struct PendingWheel(ShortsWheelContext Context, Point Point, int Delta, long Time);
+    private readonly record struct PendingInput(ShortsWheelContext Context, Point Point, int Delta, long Time,
+        IntPtr Foreground = default, bool VideoShortcut = false);
     internal event Action<string>? DeliveryFailed;
+    internal Func<int, bool>? HandleLocalWheel { get; set; }
+    internal Action<ShortsWheelContext, IntPtr>? ProtectVideoShortcut { get; set; }
 
     internal ShortsWheelController(IntPtr host, Func<Point, ShortsWheelContext?> getContext)
     {
         _host = host; _getContext = getContext; _callback = OnMouseInput;
+        _owner = System.Windows.Forms.Control.FromHandle(host);
     }
 
     internal void Start()
@@ -67,7 +61,7 @@ internal sealed class ShortsWheelController : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_hook != IntPtr.Zero) return;
         _hook = SetWindowsHookEx(14, _callback, GetModuleHandle(null), 0);
-        if (_hook == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "쇼츠 모드 휠 감시를 시작하지 못했습니다.");
+        if (_hook == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "조작 모드 휠 감시를 시작하지 못했습니다.");
         ShortsWheelTrace.Write("START hook=installed");
     }
     internal void Stop()
@@ -77,11 +71,45 @@ internal sealed class ShortsWheelController : IDisposable
         CancelPending();
         ShortsWheelTrace.Write("STOP pending=cancelled");
     }
-    internal void CancelPending()
+    internal void CancelPending() => ClearInput(stopPreview: true);
+
+    // A click supersedes delayed wheel packets but can use the same live
+    // thumbnail. Hiding and re-showing it here can detach the target mid-click.
+    internal void PrepareBrowserClick()
+    {
+        _clickInProgress = true;
+        ClearInput(stopPreview: false);
+        _preview?.ExtendIfActive();
+    }
+
+    // Keep wheel packets received during a click in the UI queue. The first
+    // click cancels old work, later clicks share the same short pause.
+    internal void FinishBrowserClick(bool resume)
+    {
+        _clickInProgress = false;
+        if (_disposed) return;
+        if (!resume) _pending.Clear();
+        ProcessPending();
+    }
+
+    internal void ShowBrowserPreview() => StartPreview(false);
+
+    private void StartPreview(bool videoTransition)
+    {
+        if (!_disposed && _owner is { IsDisposed: false, IsHandleCreated: true } && _owner.Handle == _host)
+            (_preview ??= new BrowserThumbnailPreview(_host)).Start(videoTransition);
+    }
+
+    internal void ExtendBrowserPreview(bool videoTransition = false) => _preview?.ExtendIfActive(videoTransition);
+
+    private void ClearInput(bool stopPreview)
     {
         if (_disposed) return;
-        _pending.Clear(); _accumulator = new();
-        Interlocked.Exchange(ref _webtoonPending,0);_webtoonContext=null;
+        _pending.Clear();
+        _deltaRemainder = 0;
+        if (stopPreview) _clickInProgress = false;
+        if (stopPreview) _preview?.Stop();
+        _work = new();
         _navigationCancel.Cancel();
         _navigationCancel.Dispose();
         _navigationCancel = new();
@@ -91,12 +119,19 @@ internal sealed class ShortsWheelController : IDisposable
     }
     internal bool Capture(Point screenPoint, int delta)
     {
-        if (_disposed) return false;
+        if (_disposed || delta == 0) return false;
         var context = _getContext(screenPoint);
         if (context is null) return false;
-        if (_pending.Count >= 32) return true;
-        _pending.Enqueue(new(context, screenPoint, delta, Environment.TickCount64));
-        ShortsWheelTrace.Write($"CAPTURE webtoon={context.Webtoon} pid={context.ProcessId} delta={delta} generation={context.Generation}");
+        if (HandleLocalWheel?.Invoke(delta) == true) return true;
+        delta = ScaleDelta(delta);
+        if (delta == 0) return true;
+        if (_pending.Count >= 512)
+        {
+            ShortsWheelTrace.Write("DROP reason=wheel_queue_full");
+            return true;
+        }
+        _pending.Enqueue(new(context, screenPoint, delta, Environment.TickCount64, NativeMethods.GetForegroundWindow()));
+        ShortsWheelTrace.Write($"CAPTURE pid={context.ProcessId} delta={delta} generation={context.Generation}");
         if (!PostMessage(_host, DispatchMessage, IntPtr.Zero, IntPtr.Zero)) _pending.Clear();
         return true;
     }
@@ -123,86 +158,114 @@ internal sealed class ShortsWheelController : IDisposable
     {
         while (_feedback.TryDequeue(out var feedback))
             if (feedback.Epoch == _epoch && feedback.Error.Length > 0) ReportFailure(feedback.Error);
-        if(_webtoonContext is { } pendingContext && Volatile.Read(ref _webtoonPending)!=0) BeginWebtoon(pendingContext,0);
+        if (_clickInProgress || _disposed) return;
+        if (_pending.Count > 0) Scrolling?.Invoke();
         while (_pending.TryDequeue(out var input))
         {
             if (Environment.TickCount64 - input.Time > 500 || _getContext(input.Point) != input.Context)
             { ShortsWheelTrace.Write("DROP reason=stale_or_scope_changed"); continue; }
-            if(input.Context.Webtoon)
-            {
-                BeginWebtoon(input.Context,input.Delta);continue;
-            }
-            int delta = _accumulator.Push(input.Delta, input.Time);
-            if (delta == 0) { ShortsWheelTrace.Write("DROP reason=partial_detent_or_debounce"); continue; }
-            if (NativeMethods.GetForegroundWindow() == input.Context.Source)
-            {
-                bool posted = TryForward(input.Context, input.Point, delta, out string error);
-                ShortsWheelTrace.Write($"NATIVE_POST activeBrowser=true success={posted}");
-                if (!posted) ReportFailure(error);
-            }
-            else
-            {
-                BeginNavigation(input.Context, input.Point, delta, input.Time);
-            }
+            _preview?.ExtendIfActive();
+            _work.Enqueue(input);
         }
+        StartWorker();
     }
-    internal void Navigate(ShortsWheelContext context, int delta)
+
+    internal void NavigateVideo(ShortsWheelContext context, int delta)
     {
-        if (_disposed) return;
-        if(context.Webtoon){BeginWebtoon(context,delta);return;}
-        long time = Environment.TickCount64;
-        delta = _accumulator.Push(delta, time);
-        if (delta == 0) return;
-        var point = new Point(context.VideoScreen.Left + context.VideoScreen.Width / 2, context.VideoScreen.Top + context.VideoScreen.Height / 2);
-        BeginNavigation(context, point, delta, time);
+        if (_disposed || _clickInProgress || delta == 0) return;
+        var center = new Point(context.VideoScreen.Left + context.VideoScreen.Width / 2,
+            context.VideoScreen.Top + context.VideoScreen.Height / 2);
+        var foreground = NativeMethods.GetForegroundWindow();
+        if (foreground == IntPtr.Zero || !SourceInputTarget.IsCurrent(context)) return;
+        if (foreground != context.Source && FindRenderer(context.Source, null) == IntPtr.Zero)
+            StartPreview(true);
+        else
+            _preview?.ExtendIfActive();
+        _work.Enqueue(new(context, center, delta, Environment.TickCount64, foreground, VideoShortcut: true));
+        StartWorker();
     }
-    private void BeginWebtoon(ShortsWheelContext context,int delta)
+
+    private void StartWorker()
     {
-        _webtoonContext=context;
-        if(delta!=0)
-        {
-            // Preserve high-resolution wheel deltas instead of waiting for a full notch.
-            Interlocked.Add(ref _webtoonPending,Math.Clamp(delta,-960,960));
-        }
-        if(Volatile.Read(ref _webtoonPending)==0)return;
-        if(Interlocked.CompareExchange(ref _navigationBusy,1,0)!=0)return;
-        int epoch=_epoch;var cancel=_navigationCancel.Token;
-        _=Task.Run(()=>
-        {
-            try
-            {
-                while(!cancel.IsCancellationRequested)
-                {
-                    int pending=Interlocked.Exchange(ref _webtoonPending,0);if(pending==0)break;
-                    string status=WebtoonNavigation.Scroll(context,Math.Clamp(pending,-960,960),cancel,()=>Math.Clamp(Interlocked.Exchange(ref _webtoonPending,0),-960,960));
-                    if(!cancel.IsCancellationRequested&&status.Length>0)_feedback.Enqueue((epoch,status));
-                }
-            }
-            catch(OperationCanceledException){}
-            catch(Exception ex){if(!cancel.IsCancellationRequested)_feedback.Enqueue((epoch,"웹툰 스크롤 실패 · "+ex.Message));}
-            finally{Interlocked.Exchange(ref _navigationBusy,0);if(!_disposed)PostMessage(_host,DispatchMessage,IntPtr.Zero,IntPtr.Zero);}
-        });
-    }
-    private void BeginNavigation(ShortsWheelContext context, Point point, int delta, long time)
-    {
-        if (Interlocked.CompareExchange(ref _navigationBusy, 1, 0) != 0)
-        { ShortsWheelTrace.Write("DROP reason=browser_navigation_busy"); return; }
+        var queue = _work;
+        if (_disposed || queue.IsEmpty || Interlocked.CompareExchange(ref _navigationBusy, 1, 0) != 0) return;
         int epoch = _epoch;
         var cancel = _navigationCancel.Token;
-        ShortsWheelTrace.Write("ROUTE method=UIA");
         _ = Task.Run(() =>
         {
             try
             {
-                bool invoked = ShortsNavigation.TryInvoke(context, point, delta, cancel, time + 5000, out string error);
-                if (!invoked && !cancel.IsCancellationRequested) _feedback.Enqueue((epoch, error));
+                while (!cancel.IsCancellationRequested && queue.TryDequeue(out var input))
+                {
+                    if (input.Delta == 0) continue;
+                    if (Environment.TickCount64 - input.Time > 5000)
+                    {
+                        ShortsWheelTrace.Write("SOURCE_INPUT drop=expired");
+                        continue;
+                    }
+
+                    if (NativeMethods.GetForegroundWindow() != input.Foreground) continue;
+                    if (input.VideoShortcut)
+                    {
+                        if (!ShortsNavigation.TryNavigate(input.Context, input.Point, input.Delta,
+                            cancel, input.Time + 5000, ProtectVideoShortcut, out var error, input.Foreground) &&
+                            !cancel.IsCancellationRequested && error.Length > 0)
+                            _feedback.Enqueue((epoch, error));
+                        continue;
+                    }
+
+                    // Group only contiguous events over the same point. Changes of direction
+                    // stay ordered, and a new point gets a fresh scroll provider.
+                    int TakeBatch(int amount)
+                    {
+                        while (queue.TryPeek(out var next) && !next.VideoShortcut && next.Context == input.Context && next.Point == input.Point &&
+                               next.Foreground == input.Foreground &&
+                               (amount == 0 || Math.Sign(amount) == Math.Sign(next.Delta)) &&
+                               Math.Abs((long)amount + next.Delta) <= short.MaxValue)
+                        {
+                            if (!queue.TryDequeue(out next)) break;
+                            amount += next.Delta;
+                        }
+                        return amount;
+                    }
+                    int batch = TakeBatch(input.Delta);
+                    bool backgroundBrowser = input.Foreground != input.Context.Source && TryGetBrowserProcess(input.Context.Source, out _);
+                    int More()
+                    {
+                        if (!queue.TryPeek(out var next) || Math.Sign(next.Delta) != Math.Sign(batch)) return 0;
+                        int merged = TakeBatch(batch);
+                        int added = merged - batch;
+                        batch = merged;
+                        return added;
+                    }
+                    string status = WebtoonNavigation.Scroll(input.Context, input.Point, batch,
+                        cancel, backgroundBrowser ? More : () => TakeBatch(0), video => RequestPreview(input, cancel, video));
+                    if (!cancel.IsCancellationRequested && status.Length > 0) _feedback.Enqueue((epoch, status));
+                }
             }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { if (!cancel.IsCancellationRequested) _feedback.Enqueue((epoch, "조작 실패 · " + ex.Message)); }
             finally
             {
                 Interlocked.Exchange(ref _navigationBusy, 0);
-                if (!cancel.IsCancellationRequested) PostMessage(_host, DispatchMessage, IntPtr.Zero, IntPtr.Zero);
+                if (!_disposed) PostMessage(_host, DispatchMessage, IntPtr.Zero, IntPtr.Zero);
             }
         });
+    }
+    private void RequestPreview(PendingInput input, CancellationToken cancel, bool videoTransition)
+    {
+        if (_owner == null || cancel.IsCancellationRequested) return;
+        try
+        {
+            _owner.BeginInvoke((Action)(() =>
+            {
+                if (_disposed || cancel.IsCancellationRequested || _owner.IsDisposed || !_owner.IsHandleCreated ||
+                    _owner.Handle != _host || NativeMethods.GetForegroundWindow() != input.Foreground ||
+                    _getContext(input.Point) != input.Context || !SourceInputTarget.IsCurrent(input.Context)) return;
+                StartPreview(videoTransition);
+            }));
+        }
+        catch (InvalidOperationException) { /* PIP was closed while the worker was checking the source. */ }
     }
     private void ReportFailure(string error)
     {
@@ -234,21 +297,7 @@ internal sealed class ShortsWheelController : IDisposable
             crop.Y + (int)((pipPoint.Y - video.Y) * (long)crop.Height / video.Height));
         return true;
     }
-    internal static bool TryForward(ShortsWheelContext context, Point point, int delta, out string error)
-    {
-        error = "브라우저에 스크롤을 전달하지 못했습니다.";
-        if (!TryGetBrowserProcess(context.Source, out var pid) || pid != context.ProcessId || NativeMethods.IsIconic(context.Source) ||
-            !TryMapPoint(context, point, out var sourcePoint) || !NativeMethods.GetWindowRect(context.Source, out var window))
-        { error = "연결된 브라우저 창을 복원하거나 다시 선택해 주세요."; return false; }
-        sourcePoint.Offset(window.Left, window.Top);
-        IntPtr target = FindRenderer(context.Source, sourcePoint);
-        if (target == IntPtr.Zero)
-        { error = "영상 영역에서 휠을 사용해 주세요. 브라우저의 활성 탭도 확인해 주세요."; return false; }
-        if (sourcePoint.X is < short.MinValue or > short.MaxValue || sourcePoint.Y is < short.MinValue or > short.MaxValue)
-        { error = "이 모니터 위치에서는 휠 좌표를 전달할 수 없습니다."; return false; }
-        return TryPostWheel(target, sourcePoint, delta, out error);
-    }
-    internal static IntPtr FindRenderer(IntPtr source, Point screenPoint)
+    internal static IntPtr FindRenderer(IntPtr source, Point? screenPoint)
     {
         IntPtr best = IntPtr.Zero; long bestArea = long.MaxValue;
         EnumChildWindows(source, (child, _) =>
@@ -257,9 +306,10 @@ internal sealed class ShortsWheelController : IDisposable
             GetClassName(child, name, name.Capacity);
             if (name.ToString() != "Chrome_RenderWidgetHostHWND" || !NativeMethods.IsWindowVisible(child) ||
                 !NativeMethods.GetWindowRect(child, out var r)) return true;
+            if (screenPoint == null) { best = child; return false; }
             var bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
             long area = (long)bounds.Width * bounds.Height;
-            if (bounds.Contains(screenPoint) && area < bestArea) { best = child; bestArea = area; }
+            if (bounds.Contains(screenPoint.Value) && area < bestArea) { best = child; bestArea = area; }
             return true;
         }, IntPtr.Zero);
         return best;
@@ -277,6 +327,7 @@ internal sealed class ShortsWheelController : IDisposable
     {
         if (_disposed) return;
         Stop();
+        _preview?.Dispose();
         _navigationCancel.Dispose();
         _disposed = true;
     }

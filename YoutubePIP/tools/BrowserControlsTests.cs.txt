@@ -1,0 +1,72 @@
+using System.Drawing;
+using System.Reflection;
+using System.Windows.Forms;
+using YoutubePIP.Services;
+
+internal static class BrowserControlsTests
+{
+    static void Check(bool ok, string name)
+    {
+        if (!ok) throw new InvalidOperationException(name);
+        Console.WriteLine("PASS " + name);
+    }
+
+    [STAThread] static void Main()
+    {
+        var assembly = typeof(WindowCatalog).Assembly;
+        var controls = assembly.GetType("YoutubePIP.Services.BrowserControls", true)!;
+        var method = controls.GetMethod("AcceptsInput", BindingFlags.Static | BindingFlags.NonPublic)!;
+        bool Allowed(string input) => (bool)method.Invoke(null, [input])!;
+        foreach (var text in new[] { "한글 검색어", "example.com", "https://example.com:443/a?b=1", "localhost:8080", "127.0.0.1:8080/test", "http://[::1]:9000/" })
+            Check(Allowed(text), "web address or search " + text);
+        foreach (var text in new[] { " ", "javascript:alert(1)", "JaVaScript :alert(1)", "file:///C:/test", "data:text/html,x", "test\r\nnext", @"\\server\file", @"C:\file", "ms-settings:test", "https://", new string('z', 8193) })
+            Check(!Allowed(text), "reject non-web input");
+        var action = assembly.GetType("YoutubePIP.Services.BrowserAction", true)!;
+        var target = assembly.GetType("YoutubePIP.Services.BrowserTarget", true)!;
+        var close = controls.GetMethod("CanClose", BindingFlags.Static | BindingFlags.NonPublic)!;
+        bool CanClose(string name, int tabs) => (bool)close.Invoke(null, [Activator.CreateInstance(target,
+            [Enum.Parse(action, name), Rectangle.Empty, tabs, "", ""])])!;
+        Check(CanClose("Tab", 2) && !CanClose("Tab", 1) && !CanClose("Tab", 0), "only close when another tab remains");
+        Check(!CanClose("Address", 3) && !CanClose("NewTab", 2) && !CanClose("Back", 2), "no middle click outside tabs");
+
+        var same = controls.GetMethod("SameTarget", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object Tab(string id, int count = 2, int x = 10)
+        {
+            var value = Activator.CreateInstance(target, [Enum.Parse(action, "Tab"), new Rectangle(x,10,100,32), count, "", "active"])!;
+            target.GetProperty("TabId", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(value, id);
+            return value;
+        }
+        bool Safe(object a, object b) => (bool)same.Invoke(null, [a, b, true])!;
+        Check(Safe(Tab("one"), Tab("one")), "stable tab");
+        Check(!Safe(Tab("one"), Tab("two")), "replacement tab at same position");
+        Check(!Safe(Tab("one"), Tab("one", 1)), "changed tab count");
+        Check(!Safe(Tab("one"), Tab("one", 2, 20)), "tab moved");
+        Check(!Safe(Tab(""), Tab("")), "missing tab identity");
+        Check(!Safe(Tab("one",1), Tab("one",1)), "never close the final tab");
+        var type = assembly.GetType("YoutubePIP.Windows.BrowserAddressForm", true)!;
+        var work = Screen.PrimaryScreen!.WorkingArea;
+        var click = new Point(work.Right - 3, work.Bottom - 4);
+        using var form = (Form)Activator.CreateInstance(type, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [new Rectangle(click.X - 120, click.Y - 10, 140, 70), click, 144, "example.com"], null)!;
+        var input = form.Controls.OfType<Panel>().Single().Controls.OfType<TextBox>().Single();
+        int submits = 0, cancels = 0;
+        string query = "";
+        void Subscribe(string name, Delegate action) => type.GetEvent(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetAddMethod(true)!.Invoke(form, [action]);
+        Subscribe("Submitted", (Action<string>)(s => { submits++; query = s; }));
+        Subscribe("Cancelled", (Action)(() => cancels++));
+        form.Show();
+        Application.DoEvents();
+        Check(work.Contains(form.Bounds) && input.Width > 0, "high-DPI address field fits near monitor edge");
+        Check(input.SelectedText == "example.com", "current address selected");
+        form.CancelButton!.PerformClick();
+        Check(cancels == 1 && submits == 0, "cancel without sending");
+        input.Text = "  한글 검색어  ";
+        form.AcceptButton!.PerformClick();
+        Check(submits == 1 && query == "한글 검색어", "submit trimmed Korean query");
+        type.GetMethod("BeginSubmit", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(form, null);
+        form.AcceptButton.PerformClick();
+        Check(submits == 1 && input.ReadOnly, "no duplicate submissions");
+        form.Close();
+    }
+}

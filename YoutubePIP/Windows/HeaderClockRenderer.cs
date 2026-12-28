@@ -6,8 +6,8 @@ namespace YoutubePIP.Windows;
 
 internal sealed class HeaderClockRenderer : IDisposable
 {
-    private readonly Font _timeFont = new("Segoe UI", 13, FontStyle.Bold);
-    private readonly StringFormat _format = new(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+    private readonly Font _timeFont = new("Segoe UI", 11.5f, FontStyle.Bold);
+    private readonly StringFormat _format = new(StringFormat.GenericTypographic) { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
     private static readonly CultureInfo Korean = CultureInfo.GetCultureInfo("ko-KR");
     private long _minute = -1;
     private string _time = "";

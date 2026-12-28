@@ -1,4 +1,4 @@
-﻿using System.Drawing;
+using System.Drawing;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -151,10 +151,10 @@ public sealed class NewSettingsDialog : Form
         AddContent(row);
     }
 
-    private void OpacityRow()
+    private void PercentRow(string title, string name, int min, int max, int step)
     {
         var row = Pair();
-        var label = TextLabel("불투명도", 10.5f);
+        var label = TextLabel(title, 10.5f);
         label.Margin = Padding.Empty;
         label.Anchor = AnchorStyles.Left;
         var value = TextLabel("", 10.5f, true);
@@ -163,12 +163,12 @@ public sealed class NewSettingsDialog : Form
         value.Height = 36;
         value.Margin = Padding.Empty;
         value.TextAlign = ContentAlignment.MiddleRight;
-        var slider = new OpacitySlider { Value = Math.Clamp(_draft.OpacityPercent, 10, 100), AccessibleName = "불투명도" };
+        var slider = new OpacitySlider { Minimum = min, Maximum = max, Step = step, Value = (int)Property(name).GetValue(_draft)!, AccessibleName = title };
         value.Text = slider.Value + "%";
         slider.ValueChanged += (_, _) =>
         {
             value.Text = slider.Value + "%";
-            Edit(nameof(AppSettings.OpacityPercent), slider.Value);
+            Edit(name, slider.Value);
         };
         var left = new TableLayoutPanel { AutoSize = true, RowCount = 1, ColumnCount = 2, Margin = Padding.Empty };
         left.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -244,8 +244,16 @@ public sealed class NewSettingsDialog : Form
             Toggle("원본 비율 유지", nameof(AppSettings.KeepAspectRatio));
             Toggle("위치 및 크기 잠금", nameof(AppSettings.PositionLocked));
             Toggle("클릭스루", nameof(AppSettings.ClickThrough));
+            Toggle("창 숨기기 시 영상 일시정지", nameof(AppSettings.PauseOnHide));
+            AddContent(TextLabel("PIP를 숨기면 선택한 창의 유튜브 영상을 멈춥니다. 다시 표시해도 자동 재생하지 않습니다.", 9, false, Muted));
+            Toggle("디스코드 백그라운드 영상 유지", nameof(AppSettings.KeepDiscordVideoActive));
+            AddContent(TextLabel("원본 창이 가려져도 화면공유를 재생합니다. GPU 사용량이 늘 수 있습니다.", 9, false, Muted));
+            Toggle("시작할 때 마지막 PIP 크기 복원", nameof(AppSettings.RestorePipSize));
             Toggle("시작할 때 마지막 브라우저 연결", nameof(AppSettings.AutoReconnect));
-            OpacityRow();
+            Toggle("브라우저 재연결 시 마지막 영역 복원", nameof(AppSettings.RestoreLastCrop));
+            Toggle("브라우저 재연결 시 조작 모드 복원", nameof(AppSettings.RestoreSourceControl));
+            PercentRow("불투명도", nameof(AppSettings.OpacityPercent), 10, 100, 1);
+            PercentRow("조작 모드 스크롤 감도", nameof(AppSettings.ScrollSensitivity), 50, 200, 5);
             Heading("시계 표시");
             var clock24 = new NewSettingsButton { Text = "24시간제 · 19:30", AccessibleName = "24시간제", Width = 210, Height = 42, BackColor = Surface, Selected = !_draft.ClockUse12Hour };
             var clock12 = new NewSettingsButton { Text = "12시간제 · 오후 7:30", AccessibleName = "12시간제", Width = 230, Height = 42, BackColor = Surface, Selected = _draft.ClockUse12Hour };
@@ -280,7 +288,12 @@ public sealed class NewSettingsDialog : Form
                 if(popup.ShowDialog(this)!=DialogResult.OK)return;
                 Edit(nameof(AppSettings.ClickThroughShortcut), local.ClickThroughShortcut);
                 Edit(nameof(AppSettings.HideWindowShortcut), local.HideWindowShortcut);
+                Edit(nameof(AppSettings.SourceControlShortcut), local.SourceControlShortcut);
                 Edit(nameof(AppSettings.ShortcutsEnabled), local.ShortcutsEnabled);
+                Edit(nameof(AppSettings.VideoShortcutsInNormalMode), local.VideoShortcutsInNormalMode);
+                Edit(nameof(AppSettings.PlayPauseShortcut), local.PlayPauseShortcut);
+                Edit(nameof(AppSettings.SeekBackwardShortcut), local.SeekBackwardShortcut);
+                Edit(nameof(AppSettings.SeekForwardShortcut), local.SeekForwardShortcut);
                 Edit(nameof(AppSettings.ShortsNextShortcut), local.ShortsNextShortcut);
                 Edit(nameof(AppSettings.ShortsPreviousShortcut), local.ShortsPreviousShortcut);
             };
@@ -334,20 +347,26 @@ public sealed class NewSettingsDialog : Form
             if (shortcutErrors.Count > 0) { UpdateState(string.Join(" ", shortcutErrors.Values.Distinct())); return; }
             bool shortcutsChanged = _edited.Contains(nameof(AppSettings.ClickThroughShortcut)) ||
                 _edited.Contains(nameof(AppSettings.HideWindowShortcut)) ||
+                _edited.Contains(nameof(AppSettings.SourceControlShortcut)) ||
                 _edited.Contains(nameof(AppSettings.ShortcutsEnabled)) ||
+                _edited.Contains(nameof(AppSettings.VideoShortcutsInNormalMode)) ||
+                _edited.Contains(nameof(AppSettings.PlayPauseShortcut)) ||
+                _edited.Contains(nameof(AppSettings.SeekBackwardShortcut)) ||
+                _edited.Contains(nameof(AppSettings.SeekForwardShortcut)) ||
                 _edited.Contains(nameof(AppSettings.ShortsNextShortcut)) ||
                 _edited.Contains(nameof(AppSettings.ShortsPreviousShortcut));
             if (shortcutsChanged)
             {
                 // The owner suspends its shortcuts while this modal editor is open.
-                // Reserve all enabled combinations together, even outside Shorts mode.
+                // Reserve all enabled combinations together, even when source control is off.
                 using var visibility = new GlobalShortcuts(Handle);
                 using var click = new GlobalShortcuts(Handle);
-                using var shorts = new GlobalShortcuts(Handle);
+                using var control = new GlobalShortcuts(Handle);
+                using var video = new GlobalShortcuts(Handle);
                 if (!visibility.TryApplyVisibility(candidate.HideWindowShortcut, out string error) ||
                     !click.TryApplyClickThrough(candidate.ClickThroughShortcut, out error) ||
-                    !shorts.TryApply(new ShortcutOptions(candidate.ShortcutsEnabled,
-                        candidate.ShortsNextShortcut, candidate.ShortsPreviousShortcut), out error))
+                    !control.TryApplySourceControl(candidate.SourceControlShortcut, out error) ||
+                    !video.TryApply(ShortcutOptions.FromSettings(candidate, candidate.ShortcutsEnabled), out error))
                 {
                     UpdateState(error);
                     return;

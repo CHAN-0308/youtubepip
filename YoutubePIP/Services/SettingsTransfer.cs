@@ -14,7 +14,12 @@ internal static class SettingsTransfer
         nameof(AppSettings.AlwaysOnTop), nameof(AppSettings.KeepAspectRatio), nameof(AppSettings.PositionLocked),
         nameof(AppSettings.ClickThrough), nameof(AppSettings.OpacityPercent), nameof(AppSettings.ClockUse12Hour),
         nameof(AppSettings.AutoReconnect), nameof(AppSettings.ClickThroughShortcut), nameof(AppSettings.HideWindowShortcut),
-        nameof(AppSettings.ShortcutsEnabled), nameof(AppSettings.ShortsNextShortcut), nameof(AppSettings.ShortsPreviousShortcut)
+        nameof(AppSettings.SourceControlShortcut), nameof(AppSettings.ScrollSensitivity),
+        nameof(AppSettings.RestorePipSize), nameof(AppSettings.RestoreLastCrop), nameof(AppSettings.RestoreSourceControl),
+        nameof(AppSettings.KeepDiscordVideoActive), nameof(AppSettings.PauseOnHide),
+        nameof(AppSettings.PlayPauseShortcut), nameof(AppSettings.SeekBackwardShortcut), nameof(AppSettings.SeekForwardShortcut),
+        nameof(AppSettings.ShortcutsEnabled), nameof(AppSettings.VideoShortcutsInNormalMode),
+        nameof(AppSettings.ShortsNextShortcut), nameof(AppSettings.ShortsPreviousShortcut)
     };
     private static readonly Dictionary<string, PropertyInfo> Fields =
         Portable.ToDictionary(name => name, name => typeof(AppSettings).GetProperty(name)!);
@@ -22,8 +27,11 @@ internal static class SettingsTransfer
     internal static void Export(string path, AppSettings settings, string livePath)
     {
         string target = Path.GetFullPath(path);
+        string folder = Path.GetDirectoryName(Path.GetFullPath(livePath))!;
         if (!target.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals(Path.GetFullPath(livePath), StringComparison.OrdinalIgnoreCase))
+            target.Equals(Path.GetFullPath(livePath), StringComparison.OrdinalIgnoreCase) ||
+            target.Equals(Path.Combine(folder, "YT-settings.json"), StringComparison.OrdinalIgnoreCase) ||
+            target.Equals(Path.Combine(folder, "timers.json"), StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("현재 설정 파일과 다른 .json 파일을 선택하세요.");
         var data = Fields.ToDictionary(pair => pair.Key, pair => pair.Value.GetValue(settings));
         string temp = target + $".{Guid.NewGuid():N}.tmp";
@@ -52,6 +60,8 @@ internal static class SettingsTransfer
             else if (field.PropertyType == typeof(int) && entry.Value.ValueKind == JsonValueKind.Number && entry.Value.TryGetInt32(out int number))
                 value = number;
             else throw new InvalidDataException($"설정값 형식 오류 · {entry.Name}");
+            if (entry.Name == nameof(AppSettings.ScrollSensitivity) && (int)value is < 50 or > 200)
+                throw new InvalidDataException("스크롤 감도는 50~200% 범위에서 설정하세요.");
             if (!changes.TryAdd(entry.Name, value)) throw new InvalidDataException($"중복 설정 · {entry.Name}");
             field.SetValue(check, value);
         }

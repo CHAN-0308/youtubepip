@@ -1,4 +1,4 @@
-﻿using System.Drawing;
+using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
@@ -97,6 +97,9 @@ internal sealed class NewSettingsButton : Button
 
 internal sealed class OpacitySlider : Control
 {
+    internal int Minimum { get; init; } = 10;
+    internal int Maximum { get; init; } = 100;
+    internal int Step { get; init; } = 1;
     private int _value = 100;
     internal event EventHandler? ValueChanged;
     internal int Value
@@ -104,7 +107,7 @@ internal sealed class OpacitySlider : Control
         get => _value;
         set
         {
-            int next = Math.Clamp(value, 10, 100);
+            int next = Math.Clamp(value, Minimum, Maximum);
             if (_value == next) return;
             _value = next;
             AccessibleDescription = $"{next}%";
@@ -127,7 +130,7 @@ internal sealed class OpacitySlider : Control
     }
 
     private int Inset => Math.Max(8, 10 * DeviceDpi / 96);
-    private void Pick(int x) => Value = 10 + (int)Math.Round((x - Inset) * 90d / Math.Max(1, Width - 2 * Inset));
+    private void Pick(int x) => Value = Minimum + Step * (int)Math.Round((x - Inset) * (double)(Maximum - Minimum) / (Step * Math.Max(1, Width - 2 * Inset)));
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
@@ -144,8 +147,8 @@ internal sealed class OpacitySlider : Control
         base.OnKeyDown(e);
         Value = e.KeyCode switch
         {
-            Keys.Left or Keys.Down => Value - 1, Keys.Right or Keys.Up => Value + 1,
-            Keys.Home => 10, Keys.End => 100, _ => Value
+            Keys.Left or Keys.Down => Value - Step, Keys.Right or Keys.Up => Value + Step,
+            Keys.Home => Minimum, Keys.End => Maximum, _ => Value
         };
     }
     protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
@@ -153,7 +156,7 @@ internal sealed class OpacitySlider : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         float radius = Inset * .78f, y = Height / 2f;
-        float x = Inset + (Width - 2 * Inset) * (Value - 10) / 90f;
+        float x = Inset + (Width - 2 * Inset) * (Value - Minimum) / (float)(Maximum - Minimum);
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using var pen = new Pen(Color.FromArgb(226,226,226), Inset * .45f) { StartCap = LineCap.Round, EndCap = LineCap.Round };

@@ -1,4 +1,4 @@
-﻿using System.Drawing;
+using System.Drawing;
 using System.Reflection;
 using System.Windows.Forms;
 using YoutubePIP.Models;
@@ -63,6 +63,7 @@ internal sealed class NewSettingsPopup : Form
     {
         _shortcutDraft = draft;
         AddText("Ctrl 또는 Alt와 키를 함께 누르세요. Esc로 해제합니다.", false);
+        AddText("Ctrl + 휠로 크기 조절 · Alt + 휠로 투명도 조절 · Shift + 드래그로 이동", false);
         void Binding(string title, string property, string accessible)
         {
             AddText(title);
@@ -98,18 +99,35 @@ internal sealed class NewSettingsPopup : Form
         }
         Binding("화면 숨기기 / 다시 표시", nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키");
         Binding("클릭스루 켜기 / 끄기", nameof(AppSettings.ClickThroughShortcut), "클릭스루 단축키");
+        Binding("조작 모드 켜기 / 끄기", nameof(AppSettings.SourceControlShortcut), "조작 모드 단축키");
+        AddText("유튜브 재생 제어");
+        AddText("일반 모드와 조작 모드에서 모두 사용할 수 있습니다.", false);
+        Binding("재생 / 일시정지", nameof(AppSettings.PlayPauseShortcut), "재생 / 일시정지 단축키");
+        Binding("5초 뒤로", nameof(AppSettings.SeekBackwardShortcut), "5초 뒤로 단축키");
+        Binding("5초 앞으로", nameof(AppSettings.SeekForwardShortcut), "5초 앞으로 단축키");
         var group = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, RowCount = 1 };
         group.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         group.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var toggle = new NewSettingsToggle { Checked = draft.ShortcutsEnabled, AccessibleName = "쇼츠 단축키 사용",
+        var toggle = new NewSettingsToggle { Checked = draft.ShortcutsEnabled, AccessibleName = "영상 이동 단축키 사용",
             Width = 54, Height = 34, BackColor = Color.White, Margin = Padding.Empty };
         toggle.CheckedChanged += (_, _) => { draft.ShortcutsEnabled = toggle.Checked; RefreshShortcutValidation(); };
-        group.Controls.Add(new Label { Text = "쇼츠 단축키 사용", AutoSize = true, Anchor = AnchorStyles.Left,
+        group.Controls.Add(new Label { Text = "영상 이동 단축키 사용", AutoSize = true, Anchor = AnchorStyles.Left,
             Font = new Font(Font,FontStyle.Bold) }, 0, 0);
         group.Controls.Add(toggle, 1, 0);
+        group.RowCount = 2;
+        var normal = new NewSettingsToggle { Checked = draft.VideoShortcutsInNormalMode,
+            AccessibleName = "일반 모드에서도 영상 이동 단축키 사용", Width = 54, Height = 34,
+            BackColor = Color.White, Margin = Padding.Empty };
+        var normalLabel = new Label { Text = normal.AccessibleName, AutoSize = true, Anchor = AnchorStyles.Left };
+        void RefreshNormalOption() => normalLabel.Enabled = normal.Enabled = toggle.Checked;
+        normal.CheckedChanged += (_, _) => draft.VideoShortcutsInNormalMode = normal.Checked;
+        toggle.CheckedChanged += (_, _) => RefreshNormalOption();
+        RefreshNormalOption();
+        group.Controls.Add(normalLabel, 0, 1);
+        group.Controls.Add(normal, 1, 1);
         Add(group);
-        Binding("다음 영상", nameof(AppSettings.ShortsNextShortcut), "쇼츠 다음 영상 단축키");
-        Binding("이전 영상", nameof(AppSettings.ShortsPreviousShortcut), "쇼츠 이전 영상 단축키");
+        Binding("다음 영상", nameof(AppSettings.ShortsNextShortcut), "다음 영상 단축키");
+        Binding("이전 영상", nameof(AppSettings.ShortsPreviousShortcut), "이전 영상 단축키");
         RefreshShortcutValidation();
         FormClosing += (_, e) =>
         {

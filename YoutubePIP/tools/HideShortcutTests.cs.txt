@@ -22,10 +22,100 @@ static class Tests
             base.WndProc(ref m);
         }
     }
+    static void CheckExitRepaint()
+    {
+        using var surface = new Panel();
+        surface.CreateControl();
+        var store = new YoutubePIP.Services.SettingsStore(System.IO.Path.Combine(AppContext.BaseDirectory, "exit-paint-test.json"));
+        var options = new AppSettings { AlwaysOnTop = false, AutoReconnect = false };
+        using var pip = new PipWindow(options, store) { TopLevel = false, ShowInTaskbar = false };
+        surface.Controls.Add(pip);
+        pip.Show();
+        using var menu = pip.BuildContextMenu();
+        typeof(PipWindow).GetMethod("PrepareContextMenu", Hidden)!.Invoke(pip, new object[] { menu });
+        var exit = menu.Items.Cast<ToolStripItem>().Single(item => item.Text == "YoutubePIP 종료");
+        using var frame = new Bitmap(pip.ClientSize.Width, pip.ClientSize.Height);
+        using var graphics = Graphics.FromImage(frame);
+        var paint = typeof(PipWindow).GetMethod("OnPaint", Hidden)!;
+        void Repaint()
+        {
+            using var args = new PaintEventArgs(graphics, pip.ClientRectangle);
+            paint.Invoke(pip, new object[] { args });
+        }
+        typeof(PipWindow).GetField("_noticeUntil", Hidden)!.SetValue(pip, DateTime.MinValue);
+        Repaint();
+        frame.Save(System.IO.Path.Combine(AppContext.BaseDirectory, "pip-start.png"), System.Drawing.Imaging.ImageFormat.Png);
+        Check((long)typeof(PipWindow).GetField("_displayedMinute", Hidden)!.GetValue(pip)! > 0,
+            "clock renders before menu exit");
+        // The tray can pump one more paint while FormClosed observers run, before the handle is destroyed.
+        Exception? failure = null;
+        int closed = 0;
+        pip.FormClosed += (_, _) =>
+        {
+            closed++;
+            try { graphics.Clear(Color.Magenta); Repaint(); }
+            catch (Exception ex) { failure = ex.GetBaseException(); }
+        };
+        exit.PerformClick();
+        if (failure != null) throw new Exception("Late paint failed during menu exit", failure);
+        typeof(PipWindow).GetMethod("ResumeAfterSettings", Hidden)!.Invoke(pip, new object[] { Rectangle.Empty, false });
+        Check(!pip.IsHandleCreated, "returning from settings after exit does not recreate the PIP");
+        Check(closed == 1 && pip.IsDisposed && frame.GetPixel(1, 1).ToArgb() == Color.Magenta.ToArgb(),
+            "menu exit ignores late repaint and disposes the window once");
+    }
+
+    static void CheckHiddenExit()
+    {
+        // Exercise the real PIP as a child of an off-screen panel, without showing a desktop window.
+        using var surface = new Panel();
+        surface.CreateControl();
+        var store = new YoutubePIP.Services.SettingsStore(System.IO.Path.Combine(AppContext.BaseDirectory, "hidden-exit-test.json"));
+        var options = store.Load();
+        options.AlwaysOnTop = options.AutoReconnect = false;
+        using var pip = new PipWindow(options, store) { TopLevel = false, ShowInTaskbar = false };
+        surface.Controls.Add(pip);
+        var timer = (System.Windows.Forms.Timer)typeof(PipWindow).GetField("_hiddenExitTimer", Hidden)!.GetValue(pip)!;
+        void Toggle() => typeof(PipWindow).GetMethod("ToggleWindowVisibility", Hidden)!.Invoke(pip, null);
+        void Restore() => typeof(PipWindow).GetMethod("RestoreWindow", Hidden)!.Invoke(pip, null);
+        void Pump(int milliseconds)
+        {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            do { Application.DoEvents(); Thread.Sleep(5); } while (elapsed.ElapsedMilliseconds < milliseconds);
+        }
+        int closed = 0;
+        pip.FormClosed += (_, _) => closed++;
+        Check(!timer.Enabled && timer.Interval == 1_800_000, "hidden timeout is 30 minutes and inactive at startup");
+        timer.Interval = 400; // Speed up only this test instance.
+        pip.Show();
+        Pump(50);
+        pip.WindowState = FormWindowState.Minimized;
+        Check(!timer.Enabled, "minimizing does not start hidden timeout");
+        Restore();
+        pip.Hide();
+        Check(!timer.Enabled, "temporary hide does not start hidden timeout");
+        Restore();
+        Toggle();
+        Check(!pip.Visible && timer.Enabled, "explicit hide starts the timeout");
+        Pump(100);
+        Toggle();
+        Check(pip.Visible && !timer.Enabled, "show shortcut cancels timeout");
+        Toggle();
+        Pump(250);
+        Restore();
+        Check(pip.Visible && !timer.Enabled, "tray restore cancels timeout");
+        Toggle();
+        Pump(220);
+        Check(!pip.Visible && closed == 0 && timer.Enabled, "a new hide gets the full duration");
+        Pump(350);
+        Check(closed == 1 && pip.IsDisposed && !timer.Enabled, "hidden timeout closes the form once and releases the timer");
+    }
+
     [STAThread] static int Main()
     {
         try
         {
+            CheckExitRepaint();
+            CheckHiddenExit();
             var settings = new AppSettings(); Check(settings.HideWindowShortcut == 0, "hide shortcut defaults to unassigned");
             var popupType = App.GetType("YoutubePIP.Windows.NewSettingsPopup")!;
             using (var popup = (Form)Activator.CreateInstance(popupType, Hidden, null, new object[] { "단축키 설정" }, null)!)
@@ -46,27 +136,33 @@ static class Tests
                     popupType.GetMethod("ProcessCmdKey", Hidden)!.Invoke(popup, new object[] { msg, value });
                 }
                 settings.ShortcutsEnabled = true;
-                Capture(nameof(AppSettings.ShortsNextShortcut), "쇼츠 다음 영상 단축키", Keys.Control | Keys.D);
-                Capture(nameof(AppSettings.ShortsPreviousShortcut), "쇼츠 이전 영상 단축키", Keys.Control | Keys.F);
+                Capture(nameof(AppSettings.ShortsNextShortcut), "다음 영상 단축키", Keys.Control | Keys.D);
+                Capture(nameof(AppSettings.ShortsPreviousShortcut), "이전 영상 단축키", Keys.Control | Keys.F);
                 Capture(nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키", Keys.Control | Keys.F);
                 bool HasError(string accessible)
                 {
                     var control = All(popup).OfType<Button>().Single(b => b.AccessibleName == accessible);
                     return (bool)control.GetType().GetProperty("HasError", Hidden)!.GetValue(control)!;
                 }
-                Check(HasError("화면 숨기기 단축키") && HasError("쇼츠 이전 영상 단축키"), "real key conflicts mark both bindings");
-                Capture(nameof(AppSettings.ShortsPreviousShortcut), "쇼츠 이전 영상 단축키", Keys.Control | Keys.J);
-                Check(!HasError("화면 숨기기 단축키") && !HasError("쇼츠 이전 영상 단축키"), "changing conflicting key clears both errors immediately");
+                Check(HasError("화면 숨기기 단축키") && HasError("이전 영상 단축키"), "real key conflicts mark both bindings");
+                Capture(nameof(AppSettings.ClickThroughShortcut), "클릭스루 단축키", Keys.Alt | Keys.G);
+                Capture(nameof(AppSettings.SourceControlShortcut), "조작 모드 단축키", Keys.Alt | Keys.G);
+                Check(HasError("클릭스루 단축키") && HasError("조작 모드 단축키"), "view shortcuts conflict and are highlighted");
+                Capture(nameof(AppSettings.ClickThroughShortcut), "클릭스루 단축키", Keys.Escape);
+                Capture(nameof(AppSettings.SourceControlShortcut), "조작 모드 단축키", Keys.Escape);
+                Check(!HasError("클릭스루 단축키") && !HasError("조작 모드 단축키"), "view shortcuts clear with Esc");
+                Capture(nameof(AppSettings.ShortsPreviousShortcut), "이전 영상 단축키", Keys.Control | Keys.J);
+                Check(!HasError("화면 숨기기 단축키") && !HasError("이전 영상 단축키"), "changing conflicting key clears both errors immediately");
                 Capture(nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키", Keys.Escape);
-                Capture(nameof(AppSettings.ShortsNextShortcut), "쇼츠 다음 영상 단축키", Keys.Escape);
-                Capture(nameof(AppSettings.ShortsPreviousShortcut), "쇼츠 이전 영상 단축키", Keys.Escape);
+                Capture(nameof(AppSettings.ShortsNextShortcut), "다음 영상 단축키", Keys.Escape);
+                Capture(nameof(AppSettings.ShortsPreviousShortcut), "이전 영상 단축키", Keys.Escape);
                 Check(settings.HideWindowShortcut == 0 && settings.ShortsNextShortcut == 0 && settings.ShortsPreviousShortcut == 0, "ESC can clear every shortcut");
                 Capture(nameof(AppSettings.ClickThroughShortcut), "클릭스루 단축키", Keys.Control | Keys.Alt | Keys.M);
                 Capture(nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키", Keys.Control | Keys.Alt | Keys.M);
                 Check(HasError("클릭스루 단축키") && HasError("화면 숨기기 단축키"), "click-through and hide conflict highlighted");
                 Capture(nameof(AppSettings.ClickThroughShortcut), "클릭스루 단축키", Keys.Escape);
                 Capture(nameof(AppSettings.HideWindowShortcut), "화면 숨기기 단축키", Keys.Escape);
-                Check(!HasError("화면 숨기기 단축키") && !HasError("쇼츠 다음 영상 단축키") && !HasError("쇼츠 이전 영상 단축키"), "unassigned bindings do not conflict even when enabled");
+                Check(!HasError("화면 숨기기 단축키") && !HasError("다음 영상 단축키") && !HasError("이전 영상 단축키"), "unassigned bindings do not conflict even when enabled");
                 Check(((Button)popupType.GetField("_applyButton", Hidden)!.GetValue(popup)!).Enabled, "all-unassigned draft can be applied");
                 Check(typeof(AppSettings).GetProperty("WebtoonDownShortcut") is null && !All(popup).Any(c => c.AccessibleName == "아래로 스크롤 단축키"), "Webtoon key settings removed while Shorts controls remain");
                 var clear = All(popup).OfType<Button>().Single(b => b.AccessibleName == "화면 숨기기 단축키 해제");

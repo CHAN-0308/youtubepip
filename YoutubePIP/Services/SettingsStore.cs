@@ -16,6 +16,7 @@ public sealed class SettingsStore
     private string? _original;
     private string? _lastSaved;
     private bool _canSave;
+    internal bool PreserveDisconnectedView { get; set; }
     public string? LoadNotice { get; private set; }
 
     public SettingsStore(string filePath) => FilePath = Path.GetFullPath(filePath);
@@ -80,6 +81,11 @@ public sealed class SettingsStore
     public void Save(AppSettings settings)
     {
         if (!_canSave) throw new IOException(LoadNotice ?? "설정을 먼저 불러오세요.");
+        if (PreserveDisconnectedView && settings.AutoReconnect &&
+            !string.IsNullOrWhiteSpace(settings.LastSourceProcess) && !string.IsNullOrWhiteSpace(settings.LastSourceTitle) &&
+            Parse(_lastSaved) is { } previous && previous.LastSourceProcess == settings.LastSourceProcess &&
+            previous.LastSourceTitle == settings.LastSourceTitle)
+            settings = settings.WithSavedView(previous);
         string json = JsonSerializer.Serialize(settings, Format);
         if (_original != null && json == _lastSaved) return;
         WriteAtomic(json, BackupPath);

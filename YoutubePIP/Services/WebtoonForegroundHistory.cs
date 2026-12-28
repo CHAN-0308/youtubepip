@@ -10,6 +10,7 @@ internal sealed class WebtoonForegroundHistory : IDisposable
     private readonly Func<IntPtr, bool> _eligible;
     private readonly WinEventProc _callback;
     private IntPtr _hook, _lastExternal;
+    internal event Action<IntPtr>? ForegroundChanged;
 
     internal WebtoonForegroundHistory(Func<IntPtr, bool> eligible)
     {
@@ -25,6 +26,7 @@ internal sealed class WebtoonForegroundHistory : IDisposable
     }
     internal void Observe(IntPtr window)
     {
+        ForegroundChanged?.Invoke(window);
         if (window != IntPtr.Zero && _eligible(window))
         {
             _lastExternal = window;

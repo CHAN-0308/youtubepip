@@ -72,9 +72,15 @@ static class Tests
         var edit = typeof(NewSettingsDialog).GetMethod("Edit", Hidden)!;
         var save = typeof(NewSettingsDialog).GetMethod("SaveDraft", Hidden)!;
         int combo = (int)(Keys.Control | Keys.Alt | Keys.Shift | Keys.F21);
+        Check(settings.PauseOnHide && settings.PlayPauseShortcut == 0 && settings.SeekBackwardShortcut == 0 &&
+            settings.SeekForwardShortcut == 0, "pause on hide defaults on, playback keys unbound");
         Check(RegisterHotKey(host.Handle, 1, 7, (uint)Keys.F21), "test host owns combination");
         try
         {
+            edit.Invoke(dialog, new object[] { nameof(settings.PlayPauseShortcut), combo });
+            save.Invoke(dialog, null);
+            Check(settings.PlayPauseShortcut == 0 && !File.Exists(path), "occupied playback shortcut rejected");
+            edit.Invoke(dialog, new object[] { nameof(settings.PlayPauseShortcut), 0 });
             edit.Invoke(dialog, new object[] { nameof(settings.HideWindowShortcut), combo });
             save.Invoke(dialog, null);
             Check(settings.HideWindowShortcut == 0 && !File.Exists(path), "occupied visibility shortcut blocked before save");
@@ -91,6 +97,33 @@ static class Tests
         finally { UnregisterHotKey(host.Handle, 1); }
         save.Invoke(dialog, null);
         Check(settings.ShortcutsEnabled && store.Load().ShortsNextShortcut == combo, "valid draft saved after release");
+    }
+
+    static void MissingBrowser(string path)
+    {
+        var store = new SettingsStore(path);
+        var s = store.Load();
+        s.AutoReconnect = s.RestoreLastCrop = s.RestoreSourceControl = s.WebtoonModeEnabled = true;
+        s.LastSourceProcess = "whale";
+        s.LastSourceTitle = Guid.NewGuid().ToString();
+        s.CropWidth = 320; s.CropHeight = 180;
+        s.CropSourceWidth = 960; s.CropSourceHeight = 540;
+        s.CropFromVideoFit = true;
+        store.Save(s);
+        using var p = new PipWindow(s, store) { ShowInTaskbar = false };
+        p.Show();
+        Pump(70);
+        s.OpacityPercent = 75;
+        typeof(PipWindow).GetMethod("Save", Hidden)!.Invoke(p, null);
+        var saved = new SettingsStore(path).Load();
+        Check(!s.WebtoonModeEnabled && s.CropWidth == 0 && saved.OpacityPercent == 75 &&
+            saved.WebtoonModeEnabled && saved.CropWidth == 320 && saved.CropFromVideoFit,
+            "missing browser keeps saved view without enabling stale controls");
+        typeof(PipWindow).GetMethod("ClearSource", Hidden)!.Invoke(p, new object[]{false});
+        saved = new SettingsStore(path).Load();
+        Check(!saved.WebtoonModeEnabled && saved.CropWidth == 0 && saved.LastSourceProcess == "",
+            "explicit disconnect clears pending restore");
+        p.Close();
     }
 
     static void Window(string path)
@@ -121,28 +154,168 @@ static class Tests
         Check(File.ReadAllText(path+".bak") == first && new SettingsStore(path).Load().PipWidth == pip.Width, "burst saved once");
         Call("SetSource", source.Handle, source.Text);
         Check(Field<IntPtr>("_thumbnail") != IntPtr.Zero && Field<object>("_lastThumbnail") != null && watch.Interval <= 800, "DWM stream registered");
-        Call("ToggleShortsMode");
-        Check(settings.ShortsModeEnabled, "browser mode started");
+        Check(!Field<bool>("_discordSource") && Field<object?>("_discordPreview") == null,
+            "non-Discord source never starts persistent preview");
+        void FromMenu(string title)
+        {
+            using var menu = pip.BuildContextMenu();
+            Call("PrepareContextMenu", menu);
+            var commands = menu.Items.OfType<ToolStripMenuItem>().ToArray();
+            Check(commands.All(x => x.Text != "항상 위에 표시" && x.Text != "원본 비율 유지") &&
+                commands.Any(x => x.Text == "조작 모드"), "compact PIP menu");
+            commands.Single(x => x.Text == title).PerformClick();
+        }
+        var initialBounds = pip.Bounds;
+        var work = Screen.FromRectangle(initialBounds).WorkingArea;
+        pip.Bounds = new Rectangle(work.Right - initialBounds.Width, work.Bottom - initialBounds.Height,
+            initialBounds.Width, initialBounds.Height);
+        var edge = pip.Bounds;
+        settings.PositionLocked = true;
+        FromMenu("영역 선택");
+        Pump(100);
+        var bar = Field<Form>("_cropToolbar");
+        Button ActionButton(string text) => bar.Controls.OfType<Button>().Single(b => b.Text == text);
+        void CaptureBar(string name)
+        {
+            using var image = new Bitmap(bar.Width, bar.Height);
+            bar.DrawToBitmap(image, bar.ClientRectangle);
+            image.Save(Path.Combine(AppContext.BaseDirectory, name + ".png"));
+        }
+        Check(bar.Visible && bar.Left > pip.Right && work.Contains(bar.Bounds) && !ActionButton("적용").Enabled,
+            "crop popup stays on right at screen edge");
+        CaptureBar("crop-initial");
+        void SelectPart()
+        {
+            var video = (Rectangle)Call("GetVideoRectangle")!;
+            void Mouse(string action, int factor) => Call(action, new MouseEventArgs(MouseButtons.Left, 1,
+                video.X + video.Width * factor / 4, video.Y + video.Height * factor / 4, 0));
+            Mouse("OnMouseDown", 1);
+            Mouse("OnMouseMove", 3);
+            Mouse("OnMouseUp", 3);
+        }
+        SelectPart();
+        Check(ActionButton("적용").Enabled, "crop popup enables Apply after drag");
+        CaptureBar("crop-ready");
+        ActionButton("초기화").PerformClick();
+        Check(!ActionButton("적용").Enabled && bar.Left > pip.Right && work.Contains(bar.Bounds),
+            "crop popup reset keeps right alignment");
+        SelectPart();
+        ActionButton("적용").PerformClick();
+        Check(bar.IsDisposed && pip.Bounds == edge && settings.PipX == edge.X && settings.CropWidth > 0,
+            "crop popup apply preserves locked position");
+        FromMenu("영역 선택 초기화");
+        Check(settings.CropWidth == 0 && settings.CropHeight == 0 && pip.Bounds == edge, "crop reset command");
+        settings.PositionLocked = false;
+        pip.Bounds = work;
+        FromMenu("영역 선택");
+        bar = Field<Form>("_cropToolbar");
+        Check(bar.Left > pip.Right && work.Contains(bar.Bounds), "crop popup fits beside full-width window");
+        ActionButton("닫기").PerformClick();
+        Check(pip.Bounds == work && !Field<bool>("_selectingCrop"), "crop popup cancel restores bounds");
+        pip.Bounds = initialBounds;
+        FromMenu("영역 선택");
+        bar = Field<Form>("_cropToolbar");
+        pip.Top += 14;
+        Check(bar.Top == pip.Top && bar.Left > pip.Right, "crop popup follows owner");
+        bar.Close();
+        pip.Bounds = initialBounds;
+        settings.ShortcutsEnabled = true;
+        settings.ShortsNextShortcut = (int)(Keys.Control | Keys.Alt | Keys.Shift | Keys.F22);
+        settings.ShortsPreviousShortcut = (int)(Keys.Control | Keys.Alt | Keys.Shift | Keys.F23);
+        bool Registered(int id, Keys key)
+        {
+            var shortcuts = Field<object?>("_shortcuts");
+            return shortcuts != null && (bool)shortcuts.GetType().GetMethod("Matches", Hidden)!
+                .Invoke(shortcuts, new object[] { id, (IntPtr)(((int)key << 16) | 7) })!;
+        }
+        bool BothRegistered() => Registered(0x5941, Keys.F22) && Registered(0x5942, Keys.F23);
+        bool BothReleased() => !Registered(0x5941, Keys.F22) && !Registered(0x5942, Keys.F23);
+        void ToggleControl()
+        {
+            using var popup = pip.BuildContextMenu();
+            Call("PrepareContextMenu", popup);
+            popup.Items.Cast<ToolStripItem>().Single(item => item.Text == "조작 모드").PerformClick();
+        }
+        Check(BothReleased(), "navigation keys start inactive");
+        settings.VideoShortcutsInNormalMode = true;
+        Call("RefreshShortsInput");
+        Call("UpdateThumbnail");
+        var controller = Field<object>("_shortsWheel");
+        Check(BothRegistered() && Field<object>("_shortsContext") != null && !settings.WebtoonModeEnabled &&
+            (IntPtr)controller.GetType().GetField("_hook", Hidden)!.GetValue(controller)! == IntPtr.Zero,
+            "normal mode video keys work without installing the wheel hook");
+        settings.ShortcutsEnabled = false;
+        Call("RefreshShortsInput");
+        Check(BothReleased(), "main shortcut switch overrides normal mode");
+        settings.PlayPauseShortcut = (int)(Keys.Control | Keys.Alt | Keys.Shift | Keys.F17);
+        settings.SeekBackwardShortcut = (int)(Keys.Control | Keys.Alt | Keys.Shift | Keys.F18);
+        settings.SeekForwardShortcut = (int)(Keys.Control | Keys.Alt | Keys.Shift | Keys.F19);
+        Call("RefreshShortsInput");
+        bool PlaybackRegistered() => Registered(0x5947, Keys.F17) && Registered(0x5948, Keys.F18) && Registered(0x5949, Keys.F19);
+        Check(PlaybackRegistered() && BothReleased(), "playback keys independent of navigation");
+        pip.Hide();
+        Check(!Registered(0x5947, Keys.F17) && !Registered(0x5948, Keys.F18) && !Registered(0x5949, Keys.F19),
+            "hidden PIP releases all playback keys");
+        pip.Show();
+        Check(PlaybackRegistered(), "restored PIP registers playback keys");
+        settings.PlayPauseShortcut = settings.SeekBackwardShortcut = settings.SeekForwardShortcut = 0;
+        settings.ShortcutsEnabled = true;
+        settings.VideoShortcutsInNormalMode = false;
+        Call("RefreshShortsInput");
+        Check(BothReleased(), "normal mode opt-out unregisters both keys");
+        ToggleControl();
+        Check(settings.WebtoonModeEnabled && BothRegistered(), "source control registers both configured video keys");
+        var originalSize = source.Size;
+        var locked = pip.Bounds;
+        settings.PositionLocked = true;
+        var crop = new Rectangle(280, 190, 160, 120);
+        Call("ApplyCrop", crop, false);
+        Check(pip.Bounds == locked, "locked bounds survive crop");
+        source.Size = new Size(260, 190);
+        Pump(100);
+        Call("RefreshView");
+        var full = (Size)Call("GetFullSourceSize")!;
+        var actual = (Rectangle)Call("CurrentCrop")!;
+        var context = Field<object>("_shortsContext");
+        var mapped = (Rectangle)context.GetType().GetProperty("SourceRegion")!.GetValue(context)!;
+        Check(actual != crop && actual == mapped && new Rectangle(Point.Empty, full).Contains(actual),
+            "resized source keeps display and input inside the same crop");
+        source.Size = originalSize;
+        Pump(100);
+        Call("RefreshView");
+        Check((Rectangle)Call("CurrentCrop")! == crop, "roundtrip resize has no crop drift");
+        settings.PositionLocked = false;
+        ToggleControl();
+        Check(!settings.WebtoonModeEnabled && BothReleased() && Field<object>("_shortsContext") == null,
+            "disabling source control releases video keys and input context");
+        ToggleControl();
         pip.WindowState = FormWindowState.Minimized;
         Pump(80);
-        Check(!watch.Enabled && Field<object>("_shortsContext") == null, "minimize pauses updates and input");
+        Check(!watch.Enabled && BothReleased() && Field<object>("_shortsContext") == null, "minimize pauses updates and input");
         Call("RestoreWindow");
         Pump(80);
-        Check(watch.Enabled && pip.WindowState == FormWindowState.Normal && Field<object>("_shortsContext") != null, "restore resumes input");
+        Check(watch.Enabled && pip.WindowState == FormWindowState.Normal && BothRegistered() && Field<object>("_shortsContext") != null, "restore resumes input");
         Call("ToggleWindowVisibility");
-        Check(!pip.Visible && !watch.Enabled, "hide pauses timer");
+        Check(!pip.Visible && !watch.Enabled && BothReleased(), "hide pauses timer and releases navigation keys");
+        using (var hiddenMenu = pip.BuildContextMenu())
+        {
+            Call("PrepareContextMenu", hiddenMenu);
+            Check(!hiddenMenu.Items.Cast<ToolStripItem>().Single(x => x.Text == "영역 선택").Enabled,
+                "disabled region selection while hidden");
+        }
         source.Close();
         Call("RestoreWindow");
         Pump(80);
-        Check(watch.Enabled && pip.Visible && !settings.ShortsModeEnabled && !settings.WebtoonModeEnabled &&
+        Check(watch.Enabled && pip.Visible && !settings.WebtoonModeEnabled && BothReleased() &&
             Field<IntPtr>("_thumbnail") == IntPtr.Zero, "closed source detached on resume");
         using var second = new Form { Text = "Webtoon source" };
         second.Show();
+        settings.ShortcutsEnabled = false;
         Call("SetSource", second.Handle, second.Text);
         using var menu = pip.BuildContextMenu();
         Call("PrepareContextMenu", menu);
-        menu.Items.Cast<ToolStripItem>().Single(item => item.Text == "웹툰 모드").PerformClick();
-        Check(settings.WebtoonModeEnabled, "webtoon enabled via menu");
+        menu.Items.Cast<ToolStripItem>().Single(item => item.Text == "조작 모드").PerformClick();
+        Check(settings.WebtoonModeEnabled && BothReleased(), "source control works with video shortcuts disabled");
         second.Close();
         Call("RefreshView");
         Check(!settings.WebtoonModeEnabled && Field<IntPtr>("_thumbnail") == IntPtr.Zero, "webtoon cleared on active source loss");
@@ -154,6 +327,12 @@ static class Tests
 
     static void Sizing()
     {
+        var resizeCrop = typeof(PipWindow).GetMethod("ResizeSavedCrop", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Rectangle Scale(Rectangle crop) => (Rectangle)resizeCrop.Invoke(null, new object[]{ crop, new Size(100,80), new Size(150,160) })!;
+        Check(Scale(new Rectangle(10,20,40,30)) == new Rectangle(15,40,60,60), "saved crop scales on reconnect");
+        Check(Scale(new Rectangle(int.MaxValue,20,30,30)).IsEmpty, "invalid saved crop rejected");
+        var area = new Rectangle(10,10,80,60);
+        Check((Rectangle)resizeCrop.Invoke(null, new object[] { area, new Size(100,80), Size.Empty })! == area, "saved crop survives a delayed source size");
         var map = typeof(PipWindow).Assembly.GetType("YoutubePIP.Services.VideoRegion")!.GetMethod("Map", BindingFlags.Static | BindingFlags.NonPublic)!;
         var left = new Rectangle(-1520, 120, 640, 360);
         Rectangle Map(params Rectangle[] players) => (Rectangle)map.Invoke(null, new object[] { players,
@@ -212,28 +391,54 @@ static class Tests
         live.LastSourceTitle = "private-title";
         var transfer = typeof(PipWindow).Assembly.GetType("YoutubePIP.Services.SettingsTransfer")!;
         var export = transfer.GetMethod("Export", BindingFlags.Static | BindingFlags.NonPublic)!;
-        var portable = new AppSettings { OpacityPercent = 76, AlwaysOnTop = false, AutoReconnect = true,
+        var portable = new AppSettings { PauseOnHide = false, PlayPauseShortcut = (int)(Keys.Alt | Keys.Control | Keys.F15),
+            SeekBackwardShortcut = (int)(Keys.Alt | Keys.Control | Keys.F16), SeekForwardShortcut = (int)(Keys.Alt | Keys.Control | Keys.F17),
+            KeepDiscordVideoActive = false, VideoShortcutsInNormalMode = true, ScrollSensitivity = 155, OpacityPercent = 76, AlwaysOnTop = false, AutoReconnect = true,
             LastSourceTitle = "private-title", ClickThroughShortcut = (int)(Keys.Control | Keys.Alt | Keys.F20) };
         export.Invoke(null, new object[]{backup, portable, path});
         Check(!File.ReadAllText(backup).Contains("private-title"), "window title excluded from export");
         try { export.Invoke(null, new object[]{path, portable, path}); throw new Exception("overwrote live settings"); }
         catch (TargetInvocationException ex) when (ex.InnerException is InvalidDataException) { }
+        foreach (var reserved in new[] { "yt-SETTINGS.json", "timers.json" })
+        {
+            var target = Path.Combine(folder, reserved);
+            File.WriteAllText(target, "{}");
+            try { export.Invoke(null, new object[]{target, portable, path}); throw new Exception("overwrote Maple data"); }
+            catch (TargetInvocationException ex) when (ex.InnerException is InvalidDataException) { }
+            Check(File.ReadAllText(target) == "{}", "protected export path " + reserved);
+        }
         using var dialog = new NewSettingsDialog(live, store);
         void Call(string method, params object[] args) => typeof(NewSettingsDialog).GetMethod(method, Hidden)!.Invoke(dialog, args);
         AppSettings Draft() => (AppSettings)typeof(NewSettingsDialog).GetField("_draft", Hidden)!.GetValue(dialog)!;
         IEnumerable<Control> Children(Control parent) => parent.Controls.Cast<Control>().SelectMany(c => Children(c).Prepend(c));
         var top = Children(dialog).OfType<CheckBox>().Single(c => c.AccessibleName == "항상 위에 표시");
+        var discord = Children(dialog).OfType<CheckBox>().Single(c => c.AccessibleName == "디스코드 백그라운드 영상 유지");
+        var autoPause = Children(dialog).OfType<CheckBox>().Single(c => c.AccessibleName == "창 숨기기 시 영상 일시정지");
+        Check(autoPause.Checked && live.PauseOnHide, "pause on hide switch enabled by default");
+        autoPause.Checked = false;
+        Check(!Draft().PauseOnHide && live.PauseOnHide, "pause on hide toggle stays in draft");
+        Check(discord.Checked && live.KeepDiscordVideoActive, "Discord preview enabled by default");
+        discord.Checked = false;
+        Check(!Draft().KeepDiscordVideoActive && live.KeepDiscordVideoActive, "Discord toggle stays in draft");
         top.Checked = false;
-        var slider = Children(dialog).Single(c => c.AccessibleRole == AccessibleRole.Slider);
+        var slider = Children(dialog).Single(c => c.AccessibleRole == AccessibleRole.Slider && c.AccessibleName == "불투명도");
+        var speed = Children(dialog).Single(c => c.AccessibleRole == AccessibleRole.Slider && c.AccessibleName == "조작 모드 스크롤 감도");
+        void Change(Keys key) => speed.GetType().GetMethod("OnKeyDown", Hidden)!.Invoke(speed, new object[]{new KeyEventArgs(key)});
+        Change(Keys.Right);
+        Check(Draft().ScrollSensitivity == 105 && live.ScrollSensitivity == 100, "scroll speed changes in 5 percent steps in draft");
+        Change(Keys.End);
+        Check(Draft().ScrollSensitivity == 200, "scroll speed maximum");
+        Change(Keys.Home);
+        Check(Draft().ScrollSensitivity == 50, "scroll speed minimum");
         slider.GetType().GetMethod("OnKeyDown", Hidden)!.Invoke(slider, new object[]{new KeyEventArgs(Keys.Left)});
         Check(!Draft().AlwaysOnTop && Draft().OpacityPercent == 99 && live.AlwaysOnTop && live.OpacityPercent == 100,
             "display switches and slider edit draft only");
         Call("ResetDraft");
         Call("LoadBackup", backup);
-        Check(Draft().OpacityPercent == 76 && live.OpacityPercent == 100 && !File.Exists(path), "import stays in draft");
+        Check(Draft().ScrollSensitivity == 155 && Draft().OpacityPercent == 76 && live.OpacityPercent == 100 && !File.Exists(path), "import stays in draft");
         Call("ResetDraft");
         Check(Draft().AlwaysOnTop && !Draft().AutoReconnect, "cancel imported settings");
-        foreach (string invalid in new[]{"{}", "{\"OpacityPercent\":8}", "{\"OpacityPercent\":90,\"OpacityPercent\":75}",
+        foreach (string invalid in new[]{"{}", "{\"ScrollSensitivity\":49}", "{\"ScrollSensitivity\":201}", "{\"OpacityPercent\":8}", "{\"OpacityPercent\":90,\"OpacityPercent\":75}",
             "{\"ClickThroughShortcut\":131144,\"HideWindowShortcut\":131144}", "{\"AlwaysOnTop\":\"false\"}"})
         {
             string bad = Path.Combine(folder, "invalid.json");
@@ -245,7 +450,10 @@ static class Tests
         Call("LoadBackup", backup);
         Call("SaveDraft");
         var saved = store.Load();
-        Check(saved.AutoReconnect && !saved.AlwaysOnTop && saved.OpacityPercent == 76 &&
+        Check(!saved.PauseOnHide && saved.PlayPauseShortcut == portable.PlayPauseShortcut &&
+            saved.SeekBackwardShortcut == portable.SeekBackwardShortcut && saved.SeekForwardShortcut == portable.SeekForwardShortcut,
+            "playback settings round trip");
+        Check(!saved.KeepDiscordVideoActive && saved.VideoShortcutsInNormalMode && saved.ScrollSensitivity == 155 && saved.AutoReconnect && !saved.AlwaysOnTop && saved.OpacityPercent == 76 &&
             saved.ClickThroughShortcut == portable.ClickThroughShortcut && saved.LastSourceTitle == "private-title", "transfer saved with local identity");
     }
 
@@ -258,7 +466,7 @@ static class Tests
         // A browser may expose two slightly different bounds for the same frame.
         form.Controls.Add(new Button { AccessibleName = "YouTube Video Player", Bounds = new Rectangle(30,70,511,289) });
         form.Controls.Add(new Button { Name = "movie_player", AccessibleName = "Player", Bounds = new Rectangle(30,70,512,288) });
-        using var timer = new System.Windows.Forms.Timer { Interval = 30000 };
+        using var timer = new System.Windows.Forms.Timer { Interval = 45000 };
         timer.Tick += (_,_) => form.Close();
         timer.Start();
         Application.Run(form);
@@ -274,6 +482,10 @@ static class Tests
             var settings = store.Load();
             settings.AlwaysOnTop = false;
             settings.AutoReconnect = true;
+            settings.RestorePipSize = settings.RestoreLastCrop = settings.RestoreSourceControl = true;
+            settings.PipWidth = 566;
+            settings.PipHeight = 335;
+            settings.SourceControlShortcut = (int)(Keys.Alt | Keys.Control | Keys.F18);
             settings.LastSourceTitle = title;
             settings.LastSourceProcess = "whale";
             settings.ClickThroughShortcut = (int)(Keys.Alt | Keys.Control | Keys.F20);
@@ -294,15 +506,293 @@ static class Tests
             Check(settings.ClickThrough && (GetWindowLong(pip.Handle,-20) & 0x20) != 0, "hotkey enables transparent mouse input");
             Toggle();
             Check(!settings.ClickThrough && (GetWindowLong(pip.Handle,-20) & 0x20) == 0, "hotkey restores interactive input");
-            var task = (Task)Call("FitVideoAsync")!;
+            T Get<T>(string name) => (T)typeof(PipWindow).GetField(name, Hidden)!.GetValue(pip)!;
+            void Key(int id, Keys key) => SendMessage(pip.Handle, 0x312, (IntPtr)id, (IntPtr)(((int)key << 16) | 3));
+            var playback = Get<Rectangle>("_playbackButton");
+            var choose = Get<Rectangle>("_windowButton");
+            var control = Get<Rectangle>("_sourceControlButton");
+            var fit = Get<Rectangle>("_videoFitButton");
+            var gear = Get<Rectangle>("_gearButton");
+            Check(choose.Left > 0 && choose.Right < fit.Left && fit.Right < playback.Left && playback.Right < control.Left && control.Right < gear.Left &&
+                gear.Right < pip.ClientSize.Width && new[] {choose, fit, playback, control, gear}.All(r => r.Top == gear.Top && r.Width >= 28),
+                "toolbar order and hit areas");
+            void Click(Rectangle box) => Call("OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1,
+                box.Left + box.Width / 2, box.Top + box.Height / 2, 0));
+            void Hover(int x) => Call("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, x, fit.Top + 12, 0));
+            Form? Hint() => Get<Form?>("_toolbarTip");
+            Bitmap RenderFit()
+            {
+                using var bitmap = new Bitmap(pip.ClientSize.Width, pip.ClientSize.Height);
+                using var g = Graphics.FromImage(bitmap);
+                Call("DrawFooter", g);
+                return bitmap.Clone(new Rectangle(choose.Left - 8, fit.Top - 1, gear.Right - choose.Left + 14, 30), bitmap.PixelFormat);
+            }
+            Hover(playback.Left + 8);
+            Check(pip.Cursor == Cursors.Hand && Get<object>("_hoveredAction").ToString() == "Playback", "playback button hover");
+            Hover(1);
+            using var idle = RenderFit();
+            idle.Save(Path.Combine(AppContext.BaseDirectory, "toolbar.png"));
+            var pausedField = typeof(PipWindow).GetField("_playbackPaused", Hidden)!;
+            pausedField.SetValue(pip, true);
+            using var pausedBar = RenderFit();
+            pausedField.SetValue(pip, false);
+            int startX = playback.Left - choose.Left + 8;
+            Check(Enumerable.Range(startX, playback.Width).Any(x => idle.GetPixel(x, 15) != pausedBar.GetPixel(x, 15)),
+                "paused playback changes icon");
+            pausedBar.Save(Path.Combine(AppContext.BaseDirectory, "toolbar-paused.png"));
+            Hover(fit.Left + 6);
+            Check(pip.Cursor == Cursors.Hand && Get<object>("_hoveredAction").ToString() == "Fit", "fit button hover switches to hand");
+            using var lit = RenderFit();
+            Check(lit.GetPixel(fit.Left - choose.Left + 9, 15) != idle.GetPixel(fit.Left - choose.Left + 9, 15), "fit button hover lights up outside outline");
+            lit.Save(Path.Combine(AppContext.BaseDirectory, "fit-hover.png"));
+            Pump(250);
+            Check(Hint()?.Visible != true && Get<System.Windows.Forms.Timer>("_toolbarHoverTimer").Interval == 500,
+                "fit button hint waits half a second");
+            Hover(fit.Left + 17);
+            Pump(335);
+            var hint = Hint()!;
+            Check(hint is { Visible:true, ContainsFocus:false } && hint.AccessibleName!.Contains("영상 자동 맞춤") &&
+                !hint.Bounds.IntersectsWith(pip.RectangleToScreen(fit)), "fit button motion keeps timer and hint avoids focus and button");
+            using (var snapshot = new Bitmap(hint.Width, hint.Height))
+            {
+                hint.DrawToBitmap(snapshot, hint.ClientRectangle);
+                snapshot.Save(Path.Combine(AppContext.BaseDirectory, "fit-tip.png"));
+            }
+            Toggle();
+            Check(settings.ClickThrough && !hint.Visible && pip.Cursor == Cursors.Default, "fit button hint does not block click-through hotkey");
+            Toggle();
+            Hover(fit.Left + 12);
+            Hover(gear.Left + 10);
+            Pump(535);
+            Check(hint.Visible && pip.Cursor == Cursors.Hand && hint.AccessibleName!.StartsWith("설정"), "toolbar switches hint to settings");
+            Hover(choose.Left + 10);
+            Check(!hint.Visible, "toolbar hides previous hint immediately");
+            Pump(565);
+            Check(hint.Visible && hint.AccessibleName!.StartsWith("창 선택"), "toolbar window picker hint");
+            Click(choose);
+            Pump(80);
+            var popup = Get<ContextMenuStrip>("_activePopup");
+            Check(popup.Visible && !hint.Visible && popup.Items[0].Text == "복제 없음" &&
+                popup.Items.OfType<ToolStripMenuItem>().Any(item => item.Checked && item.ToolTipText == title),
+                "toolbar directly opens window list with the current source checked");
+            Check(popup.Renderer.GetType().Name == "PipMenuRenderer", "window list uses PIP menu style");
+            popup.Close();
+            Pump(80);
+            void Snapshot(ToolStripDropDown drop, string name)
+            {
+                Check(drop.Visible && drop.Renderer.GetType().Name == "PipMenuRenderer" &&
+                    drop.BackColor == Color.FromArgb(34, 35, 39), name + " uses PIP menu style");
+                using var shot = new Bitmap(drop.Width, drop.Height);
+                drop.DrawToBitmap(shot, drop.ClientRectangle);
+                shot.Save(Path.Combine(AppContext.BaseDirectory, name + ".png"));
+                Check(shot.GetPixel(5, drop.Height / 2).G < 100, name + " dark surface");
+            }
+            using (var main = pip.BuildContextMenu())
+            {
+                Call("PrepareContextMenu", main);
+                main.Show(pip, new Point(10, 8));
+                var opacity = main.Items.OfType<ToolStripMenuItem>().Single(x => x.Text == "투명도");
+                opacity.Select();
+                Snapshot(main, "pip-menu");
+                opacity.ShowDropDown();
+                Snapshot(opacity.DropDown, "pip-opacity");
+                main.Close();
+            }
+            using (var sample = pip.BuildContextMenu())
+            {
+                // Use fixed titles so no user's window titles are stored in the preview.
+                sample.Items.Add("복제 없음");
+                sample.Items.Add(new ToolStripSeparator());
+                sample.Items.Add(new ToolStripMenuItem("재생목록 - YouTube") { Checked = true });
+                sample.Items.Add("새 탭 - Microsoft Edge");
+                sample.Items.Add("메모장");
+                sample.Show(pip, new Point(10, 8));
+                sample.Items[3].Select();
+                Snapshot(sample, "pip-picker");
+                sample.Close();
+                sample.Items.Add("작업할 때 듣는 음악 & 집중을 위한 잔잔한 피아노 연주곡 모음 - YouTube - Chrome");
+                sample.Show(pip, new Point(10, 8));
+                sample.Items[5].Select();
+                Snapshot(sample, "pip-long-title");
+                sample.Close();
+            }
+            Hover(control.Left + 12);
+            Pump(565);
+            Check(hint.Visible && hint.AccessibleName!.StartsWith("조작 모드"), "toolbar source control hint");
+            Click(control);
+            Check(settings.WebtoonModeEnabled && !hint.Visible, "toolbar enables source control");
+            Call("OnMouseLeave", EventArgs.Empty);
+            using (var active = RenderFit())
+            {
+                active.Save(Path.Combine(AppContext.BaseDirectory, "toolbar-active.png"));
+                int px = control.Left - choose.Left + 12;
+                Check(active.GetPixel(px, 15) != idle.GetPixel(px, 15), "toolbar highlights active source control");
+            }
+            Click(control);
+            Check(!settings.WebtoonModeEnabled, "toolbar disables source control");
+            using (var closeSettings = new System.Windows.Forms.Timer { Interval = 100 })
+            {
+                bool opened = false;
+                closeSettings.Tick += (_,_) =>
+                {
+                    foreach (var dialog in pip.OwnedForms.Where(f => f.Visible && f.Modal))
+                    {
+                        opened = dialog.GetType().Name == "NewSettingsDialog";
+                        dialog.Close();
+                    }
+                };
+                closeSettings.Start();
+                Click(gear);
+                Check(opened, "toolbar opens settings");
+            }
+            Hover(fit.Left + 12);
+            Pump(565);
+            Check(hint.Visible, "fit button re-entry shows hint again");
+            Call("OnMouseLeave", EventArgs.Empty);
+            Check(!hint.Visible && pip.Cursor == Cursors.Default && Get<object>("_hoveredAction").ToString() == "None", "fit button leave clears hint and highlight");
+            var beforeFit = pip.Bounds;
+            void ClickFit()
+            {
+                pip.Refresh();
+                Click(Get<Rectangle>("_videoFitButton"));
+            }
+            void WaitForFit()
+            {
+                var wait = Stopwatch.StartNew();
+                while ((!Get<Task>("_videoSearch").IsCompleted || Get<int?>("_pendingFitRevision").HasValue) &&
+                    wait.ElapsedMilliseconds < 6000) Pump(15);
+                Pump(60);
+            }
+            ClickFit();
             var sw = Stopwatch.StartNew();
-            while(!task.IsCompleted && sw.ElapsedMilliseconds < 6000) Pump(15);
-            Check(task.IsCompletedSuccessfully && settings.CropX == 30 && settings.CropY == 70 &&
-                settings.CropWidth == 512 && settings.CropHeight == 288,
-                $"UIA player mapped to DWM crop {settings.CropX},{settings.CropY} {settings.CropWidth}x{settings.CropHeight}");
-            Call("ClearSource",false);
-            Check(store.Load().LastSourceProcess == "", "manual disconnect forgets source");
+            while(!settings.CropFromVideoFit && sw.ElapsedMilliseconds < 6000) Pump(15);
+            var expected = new Rectangle(30, 70, 512, 288);
+            Check(settings.CropFromVideoFit && (Rectangle?)Call("CurrentCrop") == expected,
+                $"fit button mapped player to {settings.CropX},{settings.CropY} {settings.CropWidth}x{settings.CropHeight}");
+            pip.Refresh();
+            var fittedButton = Get<Rectangle>("_videoFitButton");
+            Call("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, fittedButton.Left + 8, fittedButton.Top + 8, 0));
+            typeof(System.Windows.Forms.Timer).GetMethod("OnTick", Hidden)!.Invoke(
+                Get<System.Windows.Forms.Timer>("_toolbarHoverTimer"), new object[] { EventArgs.Empty });
+            Check(hint.Visible && hint.AccessibleName!.Contains("맞춤 전"), "fit button explains restore");
+            using (var preview = new Bitmap(hint.Width, hint.Height))
+            {
+                hint.DrawToBitmap(preview, hint.ClientRectangle);
+                preview.Save(Path.Combine(AppContext.BaseDirectory, "fit-undo.png"));
+            }
+            ClickFit();
+            Check(!settings.CropFromVideoFit && Call("CurrentCrop") == null && pip.Bounds == beforeFit,
+                "fit restore returns to whole source and exact original bounds");
+            ClickFit();
+            WaitForFit();
+            Check(settings.CropFromVideoFit && (Rectangle?)Call("CurrentCrop") == expected, "fit button can fit again");
+            var firstSearch = Get<Task>("_videoSearch");
+            using (var menu = pip.BuildContextMenu())
+            {
+                Call("PrepareContextMenu", menu);
+                var actions = menu.Items.OfType<ToolStripMenuItem>().ToArray();
+                Check(!actions.Any(x => x.Text!.Contains("임시 보기")) &&
+                    typeof(AppSettings).GetProperty("FullViewShortcut") == null, "removed shortcut and menu");
+                actions.Single(item => item.Text == "영상 자동 맞춤").PerformClick();
+            }
+            WaitForFit();
+            Check(!ReferenceEquals(firstSearch, Get<Task>("_videoSearch")) && settings.CropFromVideoFit &&
+                (Rectangle?)Call("CurrentCrop") == expected, "fit menu always runs a fresh search");
+            var bounds = pip.Bounds;
+            Key(0x5946, Keys.F18);
+            Check(settings.WebtoonModeEnabled, "source control shortcut starts mode");
+            var noKey = Message.Create(pip.Handle, 0x0201, (IntPtr)1, (IntPtr)((120 << 16) | 120));
+            Check(!(bool)Call("HandleShiftDrag", noKey)!, "ordinary source clicks bypass local Shift drag");
+            settings.PositionLocked = true;
+            var shift = Message.Create(pip.Handle, 0x0201, (IntPtr)5, (IntPtr)((120 << 16) | 120));
+            Check((bool)Call("HandleShiftDrag", shift)! && pip.Bounds == bounds, "locked Shift drag is consumed without a source click");
+            settings.PositionLocked = false;
+            Call("AdjustViewWheel", Keys.Control, 60);
+            Check(pip.Bounds == bounds, "partial wheel delta waits");
+            Call("AdjustViewWheel", Keys.Control, 60);
+            Check(pip.Width > bounds.Width && settings.WebtoonModeEnabled, "Ctrl wheel resizes in source control");
+            var zoomed = pip.Bounds;
+            Call("AdjustViewWheel", Keys.Alt, -120);
+            Check(settings.OpacityPercent == 95 && pip.Bounds == zoomed, "Alt wheel adjusts only opacity");
+            settings.PositionLocked = true;
+            Call("AdjustViewWheel", Keys.Control, -120);
+            Check(zoomed == pip.Bounds, "position lock prevents Ctrl zoom");
+            settings.PositionLocked = false;
+            ClickFit();
+            Check(Call("CurrentCrop") == null && settings.WebtoonModeEnabled && settings.OpacityPercent == 95 &&
+                pip.Bounds == beforeFit, "fit restore after refit preserves source control and opacity");
+            Key(0x5946, Keys.F18);
+            Check(!settings.WebtoonModeEnabled, "source control shortcut stops mode");
+            var manual = new Rectangle(64, 90, 300, 180);
+            Call("ApplyCrop", manual, false);
+            Check(!settings.CropFromVideoFit, "manual crop replaces fit mode");
+            Key(0x5946, Keys.F18);
+            var manualBounds = pip.Bounds;
+            ClickFit();
+            WaitForFit();
+            Check(settings.CropFromVideoFit && (Rectangle?)Call("CurrentCrop") == expected, "manual crop can fit");
+            ClickFit();
+            Check(!settings.CropFromVideoFit && (Rectangle?)Call("CurrentCrop") == manual && pip.Bounds == manualBounds,
+                "fit restore returns to manual crop and original bounds");
+            settings.PositionLocked = true;
+            ClickFit();
+            WaitForFit();
+            Check(settings.CropFromVideoFit && pip.Bounds == manualBounds, "locked fit leaves geometry alone");
+            ClickFit();
+            Check(!settings.CropFromVideoFit && pip.Bounds == manualBounds &&
+                (Rectangle?)Call("CurrentCrop") == manual, "locked fit restore keeps geometry");
+            settings.PositionLocked = false;
+            ClickFit();
+            var rapid = Get<Rectangle>("_videoFitButton");
+            Call("OnMouseDoubleClick", new MouseEventArgs(MouseButtons.Left, 2, rapid.Left+8, rapid.Top+8, 0));
+            WaitForFit();
+            Check(!settings.CropFromVideoFit && (Rectangle?)Call("CurrentCrop") == manual && pip.Bounds == manualBounds,
+                "fit cancel ignores late results on rapid second click");
             pip.Close();
+            var restored = store.Load();
+            using var again = new PipWindow(restored, store);
+            again.Show();
+            Pump(350);
+            Check(again.Bounds == manualBounds && (Rectangle?)typeof(PipWindow).GetMethod("CurrentCrop", Hidden)!.Invoke(again,null) == manual,
+                $"reopening after undo restores manual crop and original bounds, expected {manualBounds} {manual}, got {again.Bounds} {restored.CropX},{restored.CropY},{restored.CropWidth},{restored.CropHeight} {restored.LastSourceProcess} {restored.WebtoonModeEnabled}");
+            Check(restored.WebtoonModeEnabled && restored.OpacityPercent == 95, "opt-in source control and opacity restored");
+            again.Close();
+            var automatic = store.Load();
+            automatic.CropFromVideoFit = true;
+            automatic.RestoreSourceControl = false;
+            store.Save(automatic);
+            using var fitted = new PipWindow(automatic, store);
+            fitted.Show();
+            sw.Restart();
+            while (automatic.CropWidth != 512 && sw.ElapsedMilliseconds < 6000) Pump(15);
+            Check(automatic.CropWidth == 512 && automatic.CropHeight == 288 && !automatic.WebtoonModeEnabled, "previous auto fit reapplied independently of source control");
+            var search = typeof(PipWindow).GetField("_videoSearch", Hidden)!;
+            var once = search.GetValue(fitted);
+            Pump(900);
+            Check(once != null && ReferenceEquals(once, search.GetValue(fitted)), "no continuous automatic tracking");
+            typeof(PipWindow).GetMethod("ClearSource", Hidden)!.Invoke(fitted,new object[]{false});
+            Check(store.Load().LastSourceProcess == "" && !automatic.WebtoonModeEnabled && automatic.CropWidth == 0, "manual disconnect forgets source and crop");
+            fitted.Refresh();
+            var sourceButton = (Rectangle)typeof(PipWindow).GetField("_sourceControlButton", Hidden)!.GetValue(fitted)!;
+            typeof(PipWindow).GetMethod("OnMouseClick", Hidden)!.Invoke(fitted, new object[] {
+                new MouseEventArgs(MouseButtons.Left, 1, sourceButton.Left + 10, sourceButton.Top + 10, 0) });
+            Check(!automatic.WebtoonModeEnabled, "toolbar cannot enable control without a source");
+            var disconnectedFit = (Rectangle)typeof(PipWindow).GetField("_videoFitButton", Hidden)!.GetValue(fitted)!;
+            var mouse = new MouseEventArgs(MouseButtons.None, 0, disconnectedFit.Left + 10, disconnectedFit.Top + 12, 0);
+            typeof(PipWindow).GetMethod("OnMouseMove", Hidden)!.Invoke(fitted, new object[] { mouse });
+            Pump(575);
+            var help = (Form)typeof(PipWindow).GetField("_toolbarTip", Hidden)!.GetValue(fitted)!;
+            Check(help is { Visible:true, ContainsFocus:false } && help.AccessibleName!.Contains("브라우저"),
+                "fit button explains browser requirement while disconnected");
+            using (var snapshot = new Bitmap(help.Width, help.Height))
+            {
+                help.DrawToBitmap(snapshot, help.ClientRectangle);
+                snapshot.Save(Path.Combine(AppContext.BaseDirectory, "fit-disconnected.png"));
+            }
+            var down = new MouseEventArgs(MouseButtons.Left, 1, mouse.X, mouse.Y, 0);
+            typeof(PipWindow).GetMethod("OnMouseDown", Hidden)!.Invoke(fitted, new object[] { down });
+            Check(!help.Visible, "fit button click dismisses hint immediately");
+            fitted.Close();
         }
         finally { child.Refresh(); if (!child.HasExited) { child.CloseMainWindow(); child.WaitForExit(3000); } }
     }
@@ -316,6 +806,7 @@ static class Tests
         try
         {
             Transfer(dir.FullName);
+            MissingBrowser(Path.Combine(dir.FullName, "missing.json"));
             Browser(Path.Combine(dir.FullName, "browser.json"));
             Persistence(Path.Combine(dir.FullName, "store.json"));
             Sizing();

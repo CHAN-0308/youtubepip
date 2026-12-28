@@ -1,0 +1,97 @@
+using System.Drawing;
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using YoutubePIP.Services;
+
+class SourceControlTests
+{
+    const BindingFlags Static = BindingFlags.NonPublic | BindingFlags.Static;
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetWindowLongPtrW(IntPtr hwnd, int index);
+    static void Check(bool ok, string text)
+    {
+        if (!ok) throw new Exception(text);
+        Console.WriteLine("PASS " + text);
+    }
+    static void Pump(int ms)
+    {
+        var timer = Stopwatch.StartNew();
+        do { Application.DoEvents(); Thread.Sleep(5); } while (timer.ElapsedMilliseconds < ms);
+    }
+
+    [STAThread] static int Main()
+    {
+        try
+        {
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            using var parent = new Form { ClientSize=new Size(430,280), ShowInTaskbar=false, Text="PIP source fixture" };
+            using var panel = new Panel { Dock=DockStyle.Fill };
+            using var button = new Button { Text="Click once", Bounds=new Rectangle(30,20,140,60) };
+            using var list = new ListBox { Bounds=new Rectangle(30,90,230,170) };
+            for(int i=0;i<100;i++) list.Items.Add("Row " + i);
+            int count=0;
+            button.Click += (_,_) => count++;
+            panel.Controls.Add(button); panel.Controls.Add(list); parent.Controls.Add(panel);
+            parent.Show();
+            using var keeper = new Form { Text="Focus keeper", ShowInTaskbar=false, Bounds=parent.Bounds, StartPosition=FormStartPosition.Manual };
+            keeper.Show(); keeper.Activate(); Pump(250);
+            var before=GetForegroundWindow();
+            Check(before != parent.Handle, "the source is a background application");
+            var lib = typeof(WindowCatalog).Assembly;
+            var enter = lib.GetType("YoutubePIP.Native.BrowserScrollGuard")!.GetMethod("TryEnter",Static)!;
+            long Style() => GetWindowLongPtrW(parent.Handle,-20).ToInt64();
+            long initial = Style();
+            const long noActivate = 0x08000000;
+            try
+            {
+                using var scope = (IDisposable?)enter.Invoke(null,new object[]{parent.Handle});
+                Check(scope != null && Style() == (initial | noActivate),"scroll guard sets only NOACTIVATE");
+                using ((IDisposable?)enter.Invoke(null,new object[]{parent.Handle})) { }
+                Check(Style() == (initial | noActivate),"pre-existing NOACTIVATE preserved");
+                throw new OperationCanceledException();
+            }
+            catch (OperationCanceledException) { }
+            Check(Style() == initial && before == GetForegroundWindow(),"cancellation restores source style without activation");
+            using (var pending = (IDisposable)enter.Invoke(null,new object[]{parent.Handle})!)
+            {
+                pending.GetType().GetMethod("OnExit",BindingFlags.Instance|BindingFlags.NonPublic)!
+                    .Invoke(pending,new object?[]{null,EventArgs.Empty});
+                Check(Style() == initial,"shutdown restores the style of an in-flight request");
+            }
+            Check(Style() == initial,"late completion leaves the restored style intact");
+            Check(enter.Invoke(null,new object[]{IntPtr.Zero}) == null,"invalid target cannot start guarded scroll");
+            var type = lib.GetType("YoutubePIP.Services.ShortsWheelContext")!;
+            var nav = lib.GetType("YoutubePIP.Services.WebtoonNavigation")!;
+            var crop = new Rectangle(parent.PointToScreen(Point.Empty) - new Size(parent.Location),parent.ClientSize);
+            object Context(uint pid) => Activator.CreateInstance(type,parent.Handle,pid,
+                new Rectangle(-400,20,215,140),crop,1L)!;
+            var ctx = Context((uint)Environment.ProcessId);
+            bool Click(object context)
+            {
+                object[] args={context,new Point(-355,45),""};
+                return (bool)nav.GetMethod("Click",Static)!.Invoke(null,args)!;
+            }
+            Check(Click(ctx), "nested button accepts a scaled cropped click");
+            Pump(150);
+            Check(count==1,"exactly one button action");
+            Check(!Click(Context(0)), "wrong source PID rejected");
+            button.Enabled=false;
+            Check(!Click(ctx),"disabled control rejected");
+            button.Enabled=true;
+            var task=Task.Run(()=>(string)nav.GetMethod("Scroll",Static)!.Invoke(null,
+                new object[]{ctx,new Point(-355,95),-120,CancellationToken.None,null!,null!})!);
+            var wait=Stopwatch.StartNew();
+            while(!task.IsCompleted && wait.ElapsedMilliseconds<8000)Pump(10);
+            Check(task.IsCompleted && task.Result.Length==0,"scroll dispatched");
+            Pump(150);
+            Check(list.TopIndex>0,"native list actually scrolled");
+            Check(before==GetForegroundWindow(),"no foreground change");
+            parent.Hide();
+            Check(!Click(ctx) && count==1, "hidden source and duplicate clicks blocked");
+            return 0;
+        }
+        catch(Exception e){Console.Error.WriteLine(e);return 1;}
+    }
+}

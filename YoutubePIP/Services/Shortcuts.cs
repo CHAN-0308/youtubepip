@@ -1,10 +1,23 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using YoutubePIP.Models;
 
 namespace YoutubePIP.Services;
 
-internal sealed record ShortcutOptions(bool Enabled, int Next, int Previous);
+internal sealed record ShortcutOptions(bool Enabled, int Next, int Previous)
+{
+    internal int PlayPause { get; init; }
+    internal int SeekBackward { get; init; }
+    internal int SeekForward { get; init; }
+
+    internal static ShortcutOptions FromSettings(AppSettings settings, bool navigation) =>
+        new(navigation, settings.ShortsNextShortcut, settings.ShortsPreviousShortcut)
+        {
+            PlayPause = settings.PlayPauseShortcut,
+            SeekBackward = settings.SeekBackwardShortcut,
+            SeekForward = settings.SeekForwardShortcut
+        };
+}
 
 internal static class ShortcutKeys
 {
@@ -13,9 +26,13 @@ internal static class ShortcutKeys
         var errors = new Dictionary<string, string>();
         var bindings = new[]
         {
-            (Name: nameof(settings.ShortsNextShortcut), Title: "쇼츠 다음 영상", Value: settings.ShortsNextShortcut, Enabled: settings.ShortcutsEnabled),
-            (Name: nameof(settings.ShortsPreviousShortcut), Title: "쇼츠 이전 영상", Value: settings.ShortsPreviousShortcut, Enabled: settings.ShortcutsEnabled),
+            (Name: nameof(settings.ShortsNextShortcut), Title: "다음 영상", Value: settings.ShortsNextShortcut, Enabled: settings.ShortcutsEnabled),
+            (Name: nameof(settings.ShortsPreviousShortcut), Title: "이전 영상", Value: settings.ShortsPreviousShortcut, Enabled: settings.ShortcutsEnabled),
+            (Name: nameof(settings.PlayPauseShortcut), Title: "재생 / 일시정지", Value: settings.PlayPauseShortcut, Enabled: true),
+            (Name: nameof(settings.SeekBackwardShortcut), Title: "5초 뒤로", Value: settings.SeekBackwardShortcut, Enabled: true),
+            (Name: nameof(settings.SeekForwardShortcut), Title: "5초 앞으로", Value: settings.SeekForwardShortcut, Enabled: true),
             (Name: nameof(settings.ClickThroughShortcut), Title: "클릭스루", Value: settings.ClickThroughShortcut, Enabled: true),
+            (Name: nameof(settings.SourceControlShortcut), Title: "조작 모드", Value: settings.SourceControlShortcut, Enabled: true),
             (Name: nameof(settings.HideWindowShortcut), Title: "화면 숨기기", Value: settings.HideWindowShortcut, Enabled: true)
         };
         void Error(string property, string message) => errors[property] = errors.TryGetValue(property, out var old) ? old + "\n" + message : message;
@@ -37,7 +54,7 @@ internal static class ShortcutKeys
     internal static string Format(int value) => value == 0 ? "지정 안 함" : new KeysConverter().ConvertToString((Keys)value) ?? "지정 안 함";
     internal static string? Validate(ShortcutOptions options)
     {
-        foreach (int value in new[] { options.Next, options.Previous })
+        foreach (int value in new[] { options.Next, options.Previous, options.PlayPause, options.SeekBackward, options.SeekForward })
         {
             if (value == 0) continue;
             var keys = (Keys)value;
@@ -50,7 +67,10 @@ internal static class ShortcutKeys
                 keys == (Keys.Alt | Keys.F4) || keys == (Keys.Control | Keys.Alt | Keys.Delete))
                 return "Ctrl 또는 Alt와 다른 키를 함께 눌러 주세요. Windows 키와 F12는 사용할 수 없습니다.";
         }
-        if (options.Enabled && options.Next != 0 && options.Next == options.Previous) return "다음 영상과 이전 영상에 서로 다른 단축키를 지정해 주세요.";
+        var active = new[] { options.Enabled ? options.Next : 0, options.Enabled ? options.Previous : 0,
+            options.PlayPause, options.SeekBackward, options.SeekForward };
+        if (active.Where(v => v != 0).GroupBy(v => v).Any(g => g.Count() > 1))
+            return "기능마다 서로 다른 단축키를 지정해 주세요.";
         return null;
     }
 }
@@ -61,6 +81,8 @@ internal sealed class GlobalShortcuts : IDisposable
     internal const int Message = 0x0312;
     internal const int NextId = 0x5941, PreviousId = 0x5942;
     internal const int VisibilityId = 0x5943, ClickThroughId = 0x5944;
+    internal const int SourceControlId = 0x5946;
+    internal const int PlayPauseId = 0x5947, SeekBackwardId = 0x5948, SeekForwardId = 0x5949;
     private readonly IntPtr _window;
     private readonly Dictionary<int, int> _registered = new();
     internal GlobalShortcuts(IntPtr window) => _window = window;
@@ -71,8 +93,9 @@ internal sealed class GlobalShortcuts : IDisposable
         if (error.Length > 0) return false;
         var previous = _registered.ToArray();
         Clear();
-        if (!options.Enabled) return true;
-        foreach (var (id, value) in new[] { (NextId, options.Next), (PreviousId, options.Previous) })
+        foreach (var (id, value) in new[] {
+            (NextId, options.Enabled ? options.Next : 0), (PreviousId, options.Enabled ? options.Previous : 0),
+            (PlayPauseId, options.PlayPause), (SeekBackwardId, options.SeekBackward), (SeekForwardId, options.SeekForward) })
         {
             if (value == 0) continue;
             if (Register(id, value)) continue;
@@ -93,6 +116,7 @@ internal sealed class GlobalShortcuts : IDisposable
     }
     internal bool TryApplyVisibility(int value, out string error) => TryApplySingle(VisibilityId, value, out error);
     internal bool TryApplyClickThrough(int value, out string error) => TryApplySingle(ClickThroughId, value, out error);
+    internal bool TryApplySourceControl(int value, out string error) => TryApplySingle(SourceControlId, value, out error);
 
     private bool TryApplySingle(int id, int value, out string error)
     {

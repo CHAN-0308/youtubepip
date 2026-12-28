@@ -1,4 +1,4 @@
-﻿using System.Drawing;
+using System.Drawing;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using System.Drawing.Drawing2D;
@@ -9,7 +9,7 @@ using YoutubePIP.Services;
 namespace YoutubePIP.Windows;
 
 // One self-contained PIP window.
-public sealed class PipWindow : Form
+public sealed partial class PipWindow : Form
 {
     private readonly HeaderClockRenderer _headerClock = new();
     private IntPtr _source;
@@ -35,6 +35,7 @@ public sealed class PipWindow : Form
     private uint _shortsSourcePid;
     private long _sourceGeneration;
     private readonly System.Windows.Forms.Timer _watch = new() { Interval = 800 };
+    private readonly System.Windows.Forms.Timer _hiddenExitTimer = new() { Interval = 30 * 60 * 1000 };
     private bool _closing;
     // Selection occurs directly over the currently displayed DWM PIP. No extra windows.
     private bool _selectingCrop;
@@ -50,7 +51,6 @@ public sealed class PipWindow : Form
     private bool _clickThroughReactivationArmed;
     private DateTime _noticeUntil;
     private string _notice = "";
-    private Rectangle _gearButton;
 
     private const int WM_NCHITTEST = 0x0084;
     private const int WM_SIZING = 0x0214;
@@ -92,21 +92,24 @@ public sealed class PipWindow : Form
             NativeMethods.GetWindowThreadProcessId(window, out uint pid);
             return pid != 0 && pid != (uint)Environment.ProcessId;
         });
-        // Wheel navigation is opt-in for each application session.
-        _settings.ShortsModeEnabled = false;
-        _settings.WebtoonModeEnabled = false;
-        _settings.CropX = _settings.CropY = _settings.CropWidth = _settings.CropHeight = 0;
+        _webtoonForegroundHistory.ForegroundChanged += _webtoonFocusRestore.OnForegroundChanged;
+        PrepareStartupView();
         Text = "YoutubePIP PIP";
         FormBorderStyle = FormBorderStyle.None;
         MinimumSize = new Size(300, 190);
-        // Always start at a predictable size, independent of the last crop ratio.
-        Size = new Size(644, 364 + FooterHeight);
+        Size = settings.RestorePipSize && settings.PipWidth is >= 300 and <= 32768 && settings.PipHeight is >= 190 and <= 32768
+            ? new Size(settings.PipWidth, settings.PipHeight) : new Size(644, 364 + FooterHeight);
         StartPosition = FormStartPosition.Manual;
         Location = new Point(settings.PipX, settings.PipY);
         ShowInTaskbar = true;
         TopMost = settings.AlwaysOnTop;
         BackColor = Color.FromArgb(25, 26, 29);
         DoubleBuffered = true;
+        // FormClosed handlers can pump WM_PAINT before the native window is destroyed.
+        Disposed += (_, _) => _headerClock.Dispose();
+        InitializeToolbarHover();
+        InitializeInputFeedback();
+        HandleDestroyed += (_, _) => ReleaseDiscordPreview();
         // We handle right-click explicitly, including non-client PIP areas.
         // Assigning ContextMenuStrip and handling WM_CONTEXTMENU simultaneously
         // can suppress or duplicate the first click in WinForms.
@@ -120,6 +123,11 @@ public sealed class PipWindow : Form
             ShowRightClickMenu(_rightClickScreenPoint);
         };
         _watch.Tick += (_, _) => RefreshView();
+        _hiddenExitTimer.Tick += (_, _) =>
+        {
+            _hiddenExitTimer.Stop();
+            if (!Visible && !_closing && !IsDisposed && !Disposing) Close();
+        };
         _saveDelay.Tick += (_, _) => FlushGeometry();
         ResizeBegin += (_, _) => { _draggingWindow = true; _saveDelay.Stop(); };
         ResizeEnd += (_, _) => { _draggingWindow = false; FlushGeometry(); };
@@ -142,6 +150,7 @@ public sealed class PipWindow : Form
             UpdateActivity();
             if (!_activeView) return;
             UpdateThumbnail();
+            PositionCropToolbar();
             UpdateCropOutline();
             QueueGeometry();
             Invalidate();
@@ -150,6 +159,7 @@ public sealed class PipWindow : Form
         {
             if (!_activeView || WindowState != FormWindowState.Normal) return;
             UpdateBrowserCoordinates();
+            PositionCropToolbar();
             UpdateCropOutline();
             QueueGeometry();
         };
@@ -185,6 +195,8 @@ public sealed class PipWindow : Form
         _activeView = active;
         if (!active)
         {
+            ReleaseDiscordPreview();
+            CancelBrowserInput();
             FlushGeometry();
             _sourceGeneration++; // Invalidate pending browser actions even on a quick restore.
             _watch.Stop();
@@ -198,9 +210,9 @@ public sealed class PipWindow : Form
         }
 
         try { _webtoonForegroundHistory.Start(); }
-        catch (Exception ex) { CrashLogger.Record(ex, "웹툰 이전 활성 창 감시"); }
+        catch (Exception ex) { CrashLogger.Record(ex, "원본 조작 이전 활성 창 감시"); }
         _lastThumbnail = null;
-        if (!SourceIsCurrent()) ClearSource(rememberBrowser: true);
+        CheckSourceStatus();
         RefreshShortsInput();
         RefreshView();
         Invalidate();
@@ -216,8 +228,9 @@ public sealed class PipWindow : Form
     private void RefreshView()
     {
         if (!_activeView) return;
-        if (!SourceIsCurrent()) ClearSource(rememberBrowser: true);
+        CheckSourceStatus();
         if (_thumbnail != IntPtr.Zero) UpdateThumbnail();
+        UpdateDiscordPreview();
         var now = DateTime.Now;
         if (now >= _noticeUntil && (_notice.Length != 0 || now.Ticks / TimeSpan.TicksPerMinute != _displayedMinute))
         {
@@ -239,6 +252,7 @@ public sealed class PipWindow : Form
 
     private void QueueGeometry()
     {
+        if (_arrangingCrop || _cropReturnBounds.HasValue) return;
         if (!_ready || _closing || WindowState != FormWindowState.Normal || Bounds == _lastBounds) return;
         _lastBounds = Bounds;
         _geometryPending = true;
@@ -258,6 +272,7 @@ public sealed class PipWindow : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
+        if (_closing || Disposing || IsDisposed) return;
         if (_thumbnail != IntPtr.Zero) { DrawFooter(e.Graphics); return; }
         e.Graphics.Clear(Color.FromArgb(30, 31, 35));
         using var titleFont = new Font("Segoe UI", 15, FontStyle.Bold);
@@ -284,7 +299,7 @@ public sealed class PipWindow : Form
 
     public ContextMenuStrip BuildContextMenu()
     {
-        var menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
+        var menu = PipMenuRenderer.Create();
         // Do not steal foreground activation while the popup is opening.
         // Activating the owner here caused the first menu click to dismiss the popup.
         // Never call Focus/Activate from Opened: it can steal the first click from the popup.
@@ -298,6 +313,20 @@ public sealed class PipWindow : Form
 
     // The PIP popup is populated before Show(). The tray owns a persistent menu
     // and refreshes its window list on Opening even when the PIP is hidden.
+    private void AddWindowChoices(ToolStripItemCollection items)
+    {
+        var windows = WindowCatalog.GetWindows();
+        items.Add(new ToolStripMenuItem("복제 없음", null, (_, _) => ClearSource()) { Checked = _source == IntPtr.Zero });
+        items.Add(new ToolStripSeparator());
+        if (windows.Count == 0) items.Add(new ToolStripMenuItem("선택 가능한 창 없음") { Enabled = false });
+        foreach (var w in windows)
+        {
+            var entry = w;
+            items.Add(new ToolStripMenuItem(Trim(entry.Title, 75), null, (_, _) => SetSource(entry.Handle, entry.Title))
+            { Checked = entry.Handle == _source, ToolTipText = entry.Title });
+        }
+    }
+
     private void PrepareContextMenu(ContextMenuStrip menu)
     {
         menu.SuspendLayout();
@@ -305,37 +334,33 @@ public sealed class PipWindow : Form
         {
             foreach (var item in menu.Items.Cast<ToolStripItem>().ToArray()) item.Dispose();
             var choose = new ToolStripMenuItem("창 선택");
-            var windows = WindowCatalog.GetWindows();
-            choose.DropDownItems.Add(new ToolStripMenuItem("복제 없음", null, (_, _) => ClearSource()) { Checked = _source == IntPtr.Zero });
-            choose.DropDownItems.Add(new ToolStripSeparator());
-            if (windows.Count == 0) choose.DropDownItems.Add(new ToolStripMenuItem("선택 가능한 창 없음") { Enabled = false });
-            foreach (var w in windows)
-            {
-                var entry = w;
-                choose.DropDownItems.Add(new ToolStripMenuItem(Trim(entry.Title, 75), null, (_, _) => SetSource(entry.Handle, entry.Title))
-                { Checked = entry.Handle == _source, ToolTipText = entry.Title });
-            }
+            AddWindowChoices(choose.DropDownItems);
             menu.Items.Add(choose);
             menu.Items.Add(new ToolStripSeparator());
-            var region = new ToolStripMenuItem("영역 선택", null, (_, _) => SelectRegion()) { Enabled = _source != IntPtr.Zero };
+            var region = new ToolStripMenuItem("영역 선택", null, (_, _) => SelectRegion()) { Enabled = _activeView && _source != IntPtr.Zero };
             menu.Items.Add(region);
-            menu.Items.Add(new ToolStripMenuItem("영상 영역 자동 맞춤", null, async (_, _) => await FitVideoAsync())
+            menu.Items.Add(new ToolStripMenuItem("영상 자동 맞춤", null, (_, _) => StartVideoFit())
             {
-                Enabled = _activeView && _shortsSourcePid != 0 && !_selectingCrop && _videoSearch?.IsCompleted != false
+                Enabled = CanFitVideo
             });
-            menu.Items.Add(new ToolStripMenuItem("전체 창 복제", null, (_, _) => { _cropRevision++; _settings.CropX = _settings.CropY = _settings.CropWidth = _settings.CropHeight = 0; MatchWindowToSourceRatio(); UpdateThumbnail(); Save(); }) { Enabled = _source != IntPtr.Zero });
-            menu.Items.Add(new ToolStripMenuItem("쇼츠 모드", null, (_, _) => ToggleShortsMode())
+            menu.Items.Add(new ToolStripMenuItem("영역 선택 초기화", null, (_, _) =>
             {
-                Checked = _settings.ShortsModeEnabled,
-                Enabled = _settings.ShortsModeEnabled || _shortsSourcePid != 0,
-                ToolTipText = "PIP 영상 위 휠을 연결된 웨일·크롬·엣지로 전달합니다. 포커스는 이동하지 않습니다."
+                _cropRevision++;
+                ClearCrop();
+                MatchWindowToSourceRatio();
+                KeepWindowOnScreen();
+                QueueGeometry();
+                UpdateThumbnail();
+                Save();
+            }) { Enabled = _source != IntPtr.Zero });
+            menu.Items.Add(new ToolStripMenuItem("조작 모드", null, (_, _) => ToggleSourceControl())
+            {
+                ShortcutKeyDisplayString = _settings.SourceControlShortcut == 0 ? "" : ShortcutKeys.Format(_settings.SourceControlShortcut),
+                Checked = _settings.WebtoonModeEnabled,
+                Enabled = _settings.WebtoonModeEnabled || (_sourcePid != 0 && SourceIsCurrent()),
+                ToolTipText = "주소창을 눌러 입력 · 탭 클릭으로 전환 · 탭 위에서 휠 버튼으로 닫기"
             });
-            menu.Items.Add(new ToolStripMenuItem("웹툰 모드",null,(_,_)=>
-            {
-                _settings.WebtoonModeEnabled=!_settings.WebtoonModeEnabled;_settings.ShortsModeEnabled=false;
-                _sourceGeneration++;RefreshShortsInput();UpdateThumbnail();Save();
-                ShowNotice(_settings.WebtoonModeEnabled?"웹툰 모드 · PIP 위에서 휠로 스크롤":"웹툰 모드 꺼짐");
-            }){Checked=_settings.WebtoonModeEnabled,Enabled=_settings.WebtoonModeEnabled||_shortsSourcePid!=0});
+            menu.Items.Add(new ToolStripSeparator());
             var opacity = new ToolStripMenuItem("투명도");
             foreach (int percent in new[] { 100, 90, 80, 70, 60, 50, 40, 30, 20, 10 })
             {
@@ -343,17 +368,6 @@ public sealed class PipWindow : Form
                 opacity.DropDownItems.Add(new ToolStripMenuItem($"{value}%", null, (_, _) => { _settings.OpacityPercent = value; ApplyAppearance(); Save(); }) { Checked = value == _settings.OpacityPercent });
             }
             menu.Items.Add(opacity);
-            menu.Items.Add(new ToolStripMenuItem("원본 비율 유지", null, (_, _) =>
-            {
-                _settings.KeepAspectRatio = !_settings.KeepAspectRatio;
-                if (_settings.KeepAspectRatio) MatchWindowToSourceRatio();
-                UpdateThumbnail(); Save();
-            }) { Checked = _settings.KeepAspectRatio });
-            menu.Items.Add(new ToolStripMenuItem("항상 위에 표시", null, (_, _) =>
-            {
-                _settings.AlwaysOnTop = !_settings.AlwaysOnTop;
-                ApplyAppearance(); Save();
-            }) { Checked = _settings.AlwaysOnTop });
             menu.Items.Add(new ToolStripMenuItem("클릭스루", null, (_, _) => ToggleClickThrough())
             { Checked = _settings.ClickThrough });
             var lockPosition = new ToolStripMenuItem("위치 잠금", null, (_, _) => { _settings.PositionLocked = !_settings.PositionLocked; Save(); }) { Checked = _settings.PositionLocked };
@@ -375,12 +389,16 @@ public sealed class PipWindow : Form
         if (!NativeMethods.IsWindow(hwnd)) return;
         CancelCropSelection();
         Unregister();
+        if (_source != hwnd) _settings.WebtoonModeEnabled = false;
+        _sourceStatus = "";
+        _playbackPaused = false;
         _source = hwnd;
         NativeMethods.GetWindowThreadProcessId(hwnd, out _sourcePid);
+        _discordSource = IsDiscordProcess(_sourcePid);
         _sourceGeneration++;
         _settings.LastSourceTitle = title;
         _settings.LastSourceProcess = WindowCatalog.BrowserName(hwnd);
-        _settings.CropX = _settings.CropY = _settings.CropWidth = _settings.CropHeight = 0;
+        ClearCrop();
         int hr = NativeMethods.DwmRegisterThumbnail(Handle, _source, out _thumbnail);
         if (hr < 0 || _thumbnail == IntPtr.Zero)
         {
@@ -390,31 +408,40 @@ public sealed class PipWindow : Form
             MessageBox.Show($"DWM 복제 등록 실패: 0x{hr:X8}", "YoutubePIP", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        _store.PreserveDisconnectedView = false;
+        if (restoring) RestoreStartupView();
         RefreshShortsInput();
-        MatchWindowToSourceRatio();
+        if (!restoring || !_settings.RestorePipSize) MatchWindowToSourceRatio();
+        KeepWindowOnScreen();
         UpdateThumbnail();
+        UpdateDiscordPreview();
         ScheduleRefresh(DateTime.Now);
         Invalidate();
         if (restoring)
         {
             _saveDelay.Stop();
             _geometryPending = false;
+            if (_startupAutoFit) StartVideoFit();
         }
         else Save();
     }
 
     private void ClearSource(bool rememberBrowser = false)
     {
+        _store.PreserveDisconnectedView = rememberBrowser && _settings.AutoReconnect;
         CancelCropSelection();
         Unregister();
+        _sourceStatus = "";
+        _playbackPaused = false;
         _source = IntPtr.Zero;
         _sourcePid = 0;
         _sourceGeneration++;
-        _settings.ShortsModeEnabled = _settings.WebtoonModeEnabled = false;
-        _settings.CropX = _settings.CropY = _settings.CropWidth = _settings.CropHeight = 0;
+        _settings.WebtoonModeEnabled = false;
+        ClearCrop();
         _notice = "";
         _noticeUntil = default;
         ScheduleRefresh(DateTime.Now);
+        ClearToolbarHover();
         _shortsSourcePid = 0;
         _shortsContext = null;
         _shortsWheel?.Stop();
@@ -427,6 +454,9 @@ public sealed class PipWindow : Form
 
     private void Unregister()
     {
+        ReleaseDiscordPreview();
+        _discordSource = false;
+        CancelBrowserInput();
         _lastThumbnail = null;
         if (_thumbnail != IntPtr.Zero) NativeMethods.DwmUnregisterThumbnail(_thumbnail);
         _thumbnail = IntPtr.Zero;
@@ -434,11 +464,14 @@ public sealed class PipWindow : Form
 
     private void SelectRegion()
     {
+        if (!_activeView || !Visible || WindowState != FormWindowState.Normal) return;
         if (_source == IntPtr.Zero || !NativeMethods.IsWindow(_source) || _thumbnail == IntPtr.Zero) return;
         if (_selectingCrop) { CancelCropSelection(); return; }
         _shortsWheel?.CancelPending();
         _cropRevision++;
         _priorClickThrough = _settings.ClickThrough;
+        CancelBrowserInput();
+        ClearToolbarHover();
         _selectingCrop = true;
         _draggingCrop = false;
         _cropSelection = Rectangle.Empty;
@@ -453,32 +486,67 @@ public sealed class PipWindow : Form
             _cropToolbar = null;
             CancelCropSelection();
         });
-        _cropToolbar.Show(this);
         PositionCropToolbar();
+        _cropToolbar.Show(this);
         UpdateCropOutline();
         Activate();
     }
 
+    // These bounds only make room for the toolbar. Never persist them as the user's layout.
+    private Rectangle? _cropReturnBounds;
+    private bool _arrangingCrop;
+
     private void PositionCropToolbar()
     {
-        if (_cropToolbar is null || _cropToolbar.IsDisposed) return;
-        var desktop = Screen.FromRectangle(Bounds).WorkingArea;
-        int x = Right + 12;
-        if (x + _cropToolbar.Width > desktop.Right) x = Math.Max(desktop.Left, Left - _cropToolbar.Width - 12);
-        int y = Math.Clamp(Top, desktop.Top, Math.Max(desktop.Top, desktop.Bottom - _cropToolbar.Height));
-        _cropToolbar.Location = new Point(x, y);
+        if (_arrangingCrop || !_selectingCrop || _cropToolbar is not { IsDisposed: false } bar ||
+            WindowState != FormWindowState.Normal || _closing) return;
+        _arrangingCrop = true;
+        try
+        {
+            var area = Screen.FromRectangle(Bounds).WorkingArea;
+            int gap = bar.FitToScreen(DeviceDpi, area.Width - MinimumSize.Width);
+            int rightLimit = area.Right - gap - bar.Width;
+            int width = Math.Min(Width, Math.Max(MinimumSize.Width, rightLimit - area.Left));
+            int left = Math.Min(Left, rightLimit - width);
+            if (Left != left || Width != width)
+            {
+                _cropReturnBounds ??= Bounds;
+                Bounds = new Rectangle(left, Top, width, Height);
+            }
+            int top = Math.Clamp(Top, area.Top, Math.Max(area.Top, area.Bottom - bar.Height));
+            bar.Location = new Point(Right + gap, top);
+        }
+        finally { _arrangingCrop = false; }
+    }
+
+    private void RestoreCropLayout()
+    {
+        if (_cropReturnBounds is not Rectangle previous) return;
+        _arrangingCrop = true;
+        try
+        {
+            if (!_closing && !IsDisposed && !Disposing && WindowState == FormWindowState.Normal)
+                Bounds = previous;
+        }
+        finally
+        {
+            _cropReturnBounds = null;
+            _arrangingCrop = false;
+        }
     }
 
     private void ResetCropFromToolbar()
     {
         // Reset is explicit: show the whole source again, but remain in crop mode.
-        _settings.CropX = _settings.CropY = _settings.CropWidth = _settings.CropHeight = 0;
+        RestoreCropLayout();
+        ClearCrop();
         _cropSelection = Rectangle.Empty;
         // The source rectangle must be explicitly reset to the whole source; omitting
         // DWM_TNP_RECTSOURCE can leave its previously configured clipping rectangle intact.
         if (_settings.KeepAspectRatio) MatchWindowToSourceRatio();
         KeepWindowOnScreen();
         UpdateThumbnail();
+        PositionCropToolbar();
         UpdateCropOutline();
         _cropToolbar?.SetHasSelection(false);
         Invalidate();
@@ -505,13 +573,14 @@ public sealed class PipWindow : Form
 
     private async Task FitVideoAsync()
     {
-        if (!_activeView || _selectingCrop || _shortsSourcePid == 0 || _videoSearch?.IsCompleted == false) return;
+        if (!CanFitVideo) return;
         var source = _source;
         var generation = _sourceGeneration;
         var title = WindowCatalog.ReadTitle(source);
         var revision = ++_cropRevision;
         var full = GetFullSourceSize();
         if (!NativeMethods.GetWindowRect(source, out var original)) return;
+        _pendingFitRevision = revision;
         ShowNotice("영상 영역을 찾고 있습니다…");
         Rectangle crop;
         try
@@ -524,28 +593,58 @@ public sealed class PipWindow : Form
             if (DiagnosticLog.Enabled) DiagnosticLog.Context.Write("Video fit " + ex.GetType().Name);
             crop = Rectangle.Empty;
         }
-        if (_closing || !_activeView || _shortcutSettingsOpen || _selectingCrop || revision != _cropRevision ||
-            generation != _sourceGeneration || !SourceIsCurrent()) return;
-        if (crop.Width < 2 || crop.Height < 2 || title != WindowCatalog.ReadTitle(source) || full != GetFullSourceSize() || NativeMethods.IsIconic(source) ||
-            !NativeMethods.GetWindowRect(source, out var current) || !original.Equals(current))
+
+        // Finish the entire transition on the window thread, even if the caller has
+        // no WinForms synchronization context. A second click must see a complete layout.
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
         {
-            ShowNotice("영상을 찾지 못했습니다. ‘영역 선택’을 사용하세요.");
-            return;
+            try { BeginInvoke((Action)Finish); }
+            catch (InvalidOperationException) when (_closing || IsDisposed || !IsHandleCreated) { }
         }
-        ApplyCrop(crop);
-        ShowNotice("영상 영역에 맞췄습니다.");
+        else Finish();
+
+        void Finish()
+        {
+            if (_pendingFitRevision != revision) return;
+            _pendingFitRevision = null;
+            if (IsDisposed || Disposing) return;
+            try
+            {
+                if (_closing || !_activeView || _shortcutSettingsOpen || _selectingCrop || revision != _cropRevision ||
+                    generation != _sourceGeneration || !SourceIsCurrent()) return;
+                if (crop.Width < 2 || crop.Height < 2 || title != WindowCatalog.ReadTitle(source) || full != GetFullSourceSize() || NativeMethods.IsIconic(source) ||
+                    !NativeMethods.GetWindowRect(source, out var current) || !original.Equals(current))
+                {
+                    ShowNotice("영상을 찾지 못했습니다. ‘영역 선택’을 사용하세요.");
+                    return;
+                }
+                ApplyCrop(crop, automatic: true);
+                ShowNotice("영상에 맞췄습니다. 하단 버튼으로 되돌릴 수 있습니다.");
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.Record(ex, "영상 자동 맞춤 적용");
+                ShowNotice("영상을 맞출 수 없습니다.");
+            }
+        }
     }
 
-    private void ApplyCrop(Rectangle crop)
+    private void ApplyCrop(Rectangle crop, bool automatic = false)
     {
         _cropRevision++;
-        _settings.CropX = crop.X;
-        _settings.CropY = crop.Y;
-        _settings.CropWidth = crop.Width;
-        _settings.CropHeight = crop.Height;
+        if (automatic && !_settings.CropFromVideoFit)
+        {
+            // Retain the original coordinates so resizing the source does not round the crop twice.
+            _beforeVideoFit = new FitView(
+                new Rectangle(_settings.CropX, _settings.CropY, _settings.CropWidth, _settings.CropHeight),
+                new Size(_settings.CropSourceWidth, _settings.CropSourceHeight), Bounds);
+        }
+        RememberCrop(crop, GetFullSourceSize(), automatic);
         CancelCropSelection();
         MatchWindowToSourceRatio();
         KeepWindowOnScreen();
+        QueueGeometry();
         UpdateThumbnail();
         Invalidate();
         Save();
@@ -563,6 +662,7 @@ public sealed class PipWindow : Form
 
     private void SetClickThrough(bool enabled)
     {
+        if (enabled) ClearToolbarHover();
         long style = NativeMethods.GetWindowLongPtr(Handle, NativeMethods.GWL_EXSTYLE).ToInt64();
         style |= NativeMethods.WS_EX_LAYERED;
         style = enabled ? style | NativeMethods.WS_EX_TRANSPARENT : style & ~NativeMethods.WS_EX_TRANSPARENT;
@@ -573,6 +673,7 @@ public sealed class PipWindow : Form
     {
         if (!_selectingCrop) return;
         _selectingCrop = false;
+        RestoreCropLayout();
         _draggingCrop = false;
         _cropSelection = Rectangle.Empty;
         Cursor = Cursors.Default;
@@ -688,9 +789,17 @@ public sealed class PipWindow : Form
         _cropOutline.SetSelection(_cropSelection, new Rectangle(clientOrigin, ClientSize));
     }
 
-    private Rectangle? CurrentCrop() => _settings.CropWidth > 0 && _settings.CropHeight > 0
-        ? new Rectangle(_settings.CropX, _settings.CropY, _settings.CropWidth, _settings.CropHeight)
-        : null;
+    private Rectangle? CurrentCrop()
+    {
+        if (_settings.CropWidth <= 0 || _settings.CropHeight <= 0) return null;
+        var crop = new Rectangle(_settings.CropX, _settings.CropY, _settings.CropWidth, _settings.CropHeight);
+        if (_thumbnail == IntPtr.Zero) return crop;
+        // Always scale from the actual selection, never from an already rounded frame.
+        var original = new Size(_settings.CropSourceWidth, _settings.CropSourceHeight);
+        var current = GetFullSourceSize();
+        if (current.IsEmpty) return Rectangle.Empty;
+        return ResizeSavedCrop(crop, original, current);
+    }
 
     private Size GetSourceSize()
     {
@@ -723,7 +832,7 @@ public sealed class PipWindow : Form
 
     private void MatchWindowToSourceRatio()
     {
-        if (!_settings.KeepAspectRatio) return;
+        if (_settings.PositionLocked || !_settings.KeepAspectRatio) return;
         Size src = GetSourceSize();
         if (src.Width <= 0 || src.Height <= 0) return;
         var area = GetSafeArea();
@@ -771,14 +880,25 @@ public sealed class PipWindow : Form
 
     private void UpdateThumbnail()
     {
-        if (!_activeView || _thumbnail == IntPtr.Zero || IsDisposed || ClientSize.Width <= 0 || ClientSize.Height <= 0)
+        if (_sourceStatus.Length > 0 || !_activeView || _thumbnail == IntPtr.Zero || IsDisposed || ClientSize.Width <= 0 || ClientSize.Height <= 0)
             return;
         var source = CurrentCrop() ?? GetDefaultSourceRectangle();
-        if (source.Width <= 0 || source.Height <= 0) { _shortsContext = null; return; }
+        if (source.Width <= 0 || source.Height <= 0)
+        {
+            _shortsContext = null;
+            _lastThumbnail = null;
+            return;
+        }
+        if (_lastThumbnail is { } old && old.Source != source)
+        {
+            _sourceGeneration++;
+            _shortsWheel?.CancelPending();
+            _shortsContext = null;
+        }
         var dest = GetThumbnailDestination(source.Size);
         var destination = Rectangle.FromLTRB(dest.Left, dest.Top, dest.Right, dest.Bottom);
-        if (_lastThumbnail == (source, destination) && (_shortsSourcePid == 0 ||
-            (_shortsContext?.Generation == _sourceGeneration && _shortsContext.Webtoon == _settings.WebtoonModeEnabled)))
+        if (_lastThumbnail == (source, destination) &&
+            (!NeedsInputContext || _shortsContext?.Generation == _sourceGeneration))
             return;
 
         var properties = new NativeMethods.DWM_THUMBNAIL_PROPERTIES
@@ -802,12 +922,11 @@ public sealed class PipWindow : Form
     private void UpdateBrowserCoordinates()
     {
         _shortsContext = null;
-        if (_shortsSourcePid == 0 || _lastThumbnail is not { } frame) return;
+        if (!NeedsInputContext || _sourcePid == 0 || _lastThumbnail is not { } frame) return;
         var destination = frame.Destination;
         destination.Offset(PointToScreen(Point.Empty));
         // rcSource and browser input are both relative to the outer window.
-        _shortsContext = new ShortsWheelContext(_source, _shortsSourcePid, destination, frame.Source,
-            _sourceGeneration, _settings.WebtoonModeEnabled);
+        _shortsContext = new ShortsWheelContext(_source, _sourcePid, destination, frame.Source, _sourceGeneration);
     }
 
     private NativeMethods.RECT GetThumbnailDestination(Size src)
@@ -859,31 +978,29 @@ public sealed class PipWindow : Form
 
     private ContextMenuStrip? _activePopup;
 
-    private void ToggleShortsMode()
-    {
-        _settings.ShortsModeEnabled = !_settings.ShortsModeEnabled;
-        _settings.WebtoonModeEnabled = false;
-        _sourceGeneration++;
-        RefreshShortsInput();
-        UpdateThumbnail();
-        Save();
-        ShowNotice(_settings.ShortsModeEnabled ? "쇼츠 모드 켜짐 · 영상 위에서 휠로 이동" : "쇼츠 모드 꺼짐 · 휠로 크기 조절");
-    }
-
     private void RefreshWindowShortcuts()
     {
         _clickThroughShortcut ??= new GlobalShortcuts(Handle);
         if (!_clickThroughShortcut.TryApplyClickThrough(_settings.ClickThroughShortcut, out string clickError)) ShowNotice(clickError);
         _visibilityShortcut ??= new GlobalShortcuts(Handle);
         if (!_visibilityShortcut.TryApplyVisibility(_settings.HideWindowShortcut, out string error)) ShowNotice(error);
+        _sourceControlShortcut ??= new GlobalShortcuts(Handle);
+        if (!_sourceControlShortcut.TryApplySourceControl(_settings.SourceControlShortcut, out error)) ShowNotice(error);
     }
 
     private void ToggleWindowVisibility()
     {
-        if (_closing || _selectingCrop || _shortcutSettingsOpen || OwnedForms.Any(f => f.Visible)) return;
+        if (_closing || _selectingCrop || _shortcutSettingsOpen || HasOpenDialog) return;
         if (!_activeView) { RestoreWindow(); return; }
         _activePopup?.Close();
+        // Start while the child can still signal a visible thumbnail to Chromium.
+        if (_settings.PauseOnHide && _shortsSourcePid != 0)
+            (_playbackPreview ??= new BrowserThumbnailPreview(Handle)).Start(videoTransition: true);
         Hide();
+        if (!Visible && _settings.PauseOnHide && _shortsSourcePid != 0 && !_closing)
+            RequestPlayback(PlaybackCommand.Pause);
+        // Only an explicit hide starts the countdown. Temporary hides and minimization do not.
+        if (!Visible && !_closing && !IsDisposed) _hiddenExitTimer.Start();
     }
 
     internal void RestoreWindow()
@@ -897,44 +1014,65 @@ public sealed class PipWindow : Form
 
     protected override void OnVisibleChanged(EventArgs e)
     {
+        if (Visible) _hiddenExitTimer.Stop();
         base.OnVisibleChanged(e);
         UpdateActivity();
     }
 
+    private bool VideoShortcutsActive => _shortsSourcePid != 0 && _settings.ShortcutsEnabled &&
+        (_settings.WebtoonModeEnabled || _settings.VideoShortcutsInNormalMode);
+
+    private bool PlaybackShortcutsActive => _shortsSourcePid != 0 &&
+        (_settings.PlayPauseShortcut != 0 || _settings.SeekBackwardShortcut != 0 || _settings.SeekForwardShortcut != 0);
+
+    private bool NeedsInputContext => _settings.WebtoonModeEnabled || VideoShortcutsActive;
+
     private void RefreshShortsInput()
     {
+        CancelBrowserInput();
         _shortsSourcePid = ShortsWheelController.TryGetBrowserProcess(_source, out var pid) ? pid : 0;
         _shortsWheel?.Stop();
         _shortcuts?.Clear();
-        if (_shortsSourcePid == 0)
+        _shortsContext = null;
+        if (_sourcePid == 0 || !SourceIsCurrent())
         {
-            _settings.ShortsModeEnabled = _settings.WebtoonModeEnabled = false;
+            _settings.WebtoonModeEnabled = false;
             return;
         }
-        if (!_activeView || _shortcutSettingsOpen || (!_settings.ShortsModeEnabled && !_settings.WebtoonModeEnabled)) return;
+        if (!_activeView || _shortcutSettingsOpen || (!NeedsInputContext && !PlaybackShortcutsActive)) return;
         try
         {
             if (_shortsWheel is null)
             {
                 _shortsWheel = new ShortsWheelController(Handle, GetShortsContext);
                 _shortsWheel.DeliveryFailed += message => ShowNotice(message);
+                _shortsWheel.HandleLocalWheel = QueueLocalWheel;
+                _shortsWheel.ProtectVideoShortcut = ProtectVideoShortcutForeground;
             }
-            _shortsWheel.Start();
+            _shortsWheel.Sensitivity = _settings.ScrollSensitivity;
+            _shortsWheel.Scrolling = ResetPointer;
+            if (_settings.WebtoonModeEnabled) _shortsWheel.Start();
+            if (!VideoShortcutsActive && !PlaybackShortcutsActive) return;
             _shortcuts ??= new GlobalShortcuts(Handle);
-            if (!_shortcuts.TryApply(new ShortcutOptions(_settings.ShortsModeEnabled && _settings.ShortcutsEnabled, _settings.ShortsNextShortcut, _settings.ShortsPreviousShortcut), out string error)) ShowNotice(error);
+            var options = ShortcutOptions.FromSettings(_settings, VideoShortcutsActive);
+            if (!_shortcuts.TryApply(options, out string error)) ShowNotice(error);
         }
         catch (Exception ex)
         {
-            _settings.ShortsModeEnabled = false;_settings.WebtoonModeEnabled = false;
-            CrashLogger.Report(ex, "브라우저 조작 모드 시작");
+            _shortsWheel?.Stop();
+            _shortcuts?.Clear();
+            _settings.WebtoonModeEnabled = false;
+            CrashLogger.Report(ex, "조작 모드 시작");
         }
     }
 
     private ShortsWheelContext? GetShortsContext(Point point)
     {
-        if ((!_settings.ShortsModeEnabled && !_settings.WebtoonModeEnabled) || _closing || IsDisposed || !Visible || WindowState != FormWindowState.Normal ||
+        if (_sourceStatus.Length != 0 || _addressForm != null || !_settings.WebtoonModeEnabled || _closing || IsDisposed || !Visible || WindowState != FormWindowState.Normal ||
             _selectingCrop || _activePopup?.Visible == true || _thumbnail == IntPtr.Zero ||
             _shortsContext is not { } context || !context.VideoScreen.Contains(point)) return null;
+        // Between refresh ticks never send an input to coordinates from the old source size.
+        if (CurrentCrop() is Rectangle crop && crop != context.SourceRegion) return null;
         IntPtr root = NativeMethods.GetAncestor(NativeMethods.WindowFromPoint(point), 2);
         if (root != Handle)
         {
@@ -956,33 +1094,76 @@ public sealed class PipWindow : Form
         !_closing && !IsDisposed && _activePopup?.Visible != true &&
         GetVideoRectangle().Contains(PointToClient(point));
 
+    private void ProtectVideoShortcutForeground(ShortsWheelContext context, IntPtr original)
+    {
+        // Only the explicit video button action can arm this watcher. A wheel
+        // gesture must never bring a previously active window to the front.
+        if (_closing || !IsHandleCreated || IsDisposed) return;
+        BeginInvoke((Action)(() =>
+        {
+            if (_shortsContext != context || !VideoShortcutsActive ||
+                !_activeView || _closing || IsDisposed || _activePopup?.Visible == true) return;
+            var current = NativeMethods.GetForegroundWindow();
+            if (current != original && current != context.Source) return;
+            _ = _webtoonFocusRestore.RestoreAsync(original, Handle, context.Source,
+                () => !_closing && _activeView && !IsDisposed && VideoShortcutsActive &&
+                    _activePopup?.Visible != true && _shortsContext == context);
+        }));
+    }
+
     private async void DeliverWebtoonClick(Point point, IntPtr originalForeground)
     {
-        if (GetShortsContext(point) is not { Webtoon: true } context)
+        if (_addressForm != null)
+        {
+            if (!_addressForm.Submitting) _addressForm.CancelButton?.PerformClick();
+            return;
+        }
+        if (GetShortsContext(point) is not { } context)
         {
             ShortsWheelTrace.Write("WEBTOON_CLICK rejected=context_unavailable");
             return;
         }
-        originalForeground = _webtoonForegroundHistory.Resolve(originalForeground);
+        if (_shortsSourcePid != 0)
+        {
+            if (BrowserControls.TryMapScreen(context, point, out var screen))
+                await HandleBrowserClick(context, point, screen, originalForeground, middle: false);
+            else if (SourceIsCurrent()) ShowNotice("원본 창을 복원하거나 대화상자를 닫아 주세요.");
+            return;
+        }
+        PulseClick(point);
+        // Only protect the actual foreground at press time. A saved window may now be in the background.
+        _webtoonFocusRestore.Cancel();
+        bool protect = originalForeground != IntPtr.Zero &&
+            originalForeground != context.Source && originalForeground == NativeMethods.GetForegroundWindow();
         try
         {
-            if (!WebtoonNavigation.Click(context, point, out var error)) ShowNotice(error);
-            await _webtoonFocusRestore.RestoreAsync(originalForeground, Handle, context.Source,
+            var guard = protect ? _webtoonFocusRestore.RestoreAsync(originalForeground, Handle, context.Source,
                 () => _activeView && !_closing && !IsDisposed && _settings.WebtoonModeEnabled &&
-                    _activePopup?.Visible != true && _sourceGeneration == context.Generation && _source == context.Source);
+                    _activePopup?.Visible != true && _sourceGeneration == context.Generation && _source == context.Source)
+                : Task.CompletedTask;
+            if (!WebtoonNavigation.Click(context, point, out var error))
+            {
+                _webtoonFocusRestore.Cancel();
+                ShowNotice(error);
+            }
+            await guard;
         }
-        catch (Exception ex) { CrashLogger.Record(ex, "웹툰 클릭 포커스 복원"); }
+        catch (Exception ex) { CrashLogger.Record(ex, "원본 조작 클릭 포커스 복원"); }
     }
 
-    private void ShowRightClickMenu(Point screenPoint)
+    private void ShowRightClickMenu(Point screenPoint) => ShowPopup(screenPoint, windowsOnly: false);
+
+    private void ShowPopup(Point screenPoint, bool windowsOnly)
     {
         if (IsDisposed || !IsHandleCreated || !Visible || _settings.ClickThrough || _selectingCrop) return;
-        if ((DateTime.UtcNow - _lastContextShowUtc).TotalMilliseconds < 250)
+        if (!windowsOnly && (DateTime.UtcNow - _lastContextShowUtc).TotalMilliseconds < 250)
         {
             TraceContext("menu: duplicate suppressed");
             return;
         }
+        ClearToolbarHover();
         _lastContextShowUtc = DateTime.UtcNow;
+        CancelBrowserInput();
         _shortsWheel?.CancelPending();
 
         // A reused ContextMenuStrip can retain a native popup/owner state from
@@ -992,7 +1173,8 @@ public sealed class PipWindow : Form
         try
         {
             popup = BuildContextMenu();
-            PrepareContextMenu(popup);
+            if (windowsOnly) AddWindowChoices(popup.Items);
+            else PrepareContextMenu(popup);
             TraceContext($"menu: prepared items={popup.Items.Count}");
             if (popup.Items.Count == 0) { popup.Dispose(); return; }
             var shownPopup = popup;
@@ -1020,14 +1202,15 @@ public sealed class PipWindow : Form
             // mouse activation, hover and first-click input. The earlier blank
             // popup occurred with an old/rebuilt menu; this version prepares
             // a fresh menu fully before calling Show.
-            shownPopup.Show(this, PointToClient(screenPoint));
+            if (windowsOnly) shownPopup.Show(this, PointToClient(screenPoint), ToolStripDropDownDirection.AboveLeft);
+            else shownPopup.Show(this, PointToClient(screenPoint));
             TraceContext($"menu: Show returned visible={shownPopup.Visible} items={shownPopup.Items.Count}");
         }
         catch (Exception ex)
         {
             TraceContext("menu: Show exception=" + ex.GetType().Name + ": " + ex.Message);
             if (popup is not null && !popup.Visible) popup.Dispose();
-            CrashLogger.Record(ex, "우클릭 메뉴 표시");
+            CrashLogger.Record(ex, windowsOnly ? "창 선택 목록 표시" : "우클릭 메뉴 표시");
         }
     }
 
@@ -1036,7 +1219,7 @@ public sealed class PipWindow : Form
         if (m.Msg == GlobalShortcuts.Message &&
             _clickThroughShortcut?.Matches(m.WParam.ToInt32(), m.LParam) == true)
         {
-            if (_activeView && !Modal && !OwnedForms.Any(f => f.Visible)) ToggleClickThrough();
+            if (_activeView && !Modal && !HasOpenDialog) ToggleClickThrough();
             m.Result = IntPtr.Zero;
             return;
         }
@@ -1047,13 +1230,26 @@ public sealed class PipWindow : Form
             m.Result = IntPtr.Zero;
             return;
         }
+        if (HandleControlShortcut(ref m)) return;
         if (m.Msg == GlobalShortcuts.Message && _shortcuts is not null)
         {
-            if (_shortcuts.TryGetDirection(m.WParam.ToInt32(), m.LParam, out int delta) &&
-                _settings.ShortsModeEnabled && _settings.ShortcutsEnabled && !_shortcutSettingsOpen && !_closing && !_selectingCrop &&
-                _activePopup?.Visible != true && !Modal && !OwnedForms.Any(f => f.Visible) &&
+            int id = m.WParam.ToInt32();
+            if (id is GlobalShortcuts.PlayPauseId or GlobalShortcuts.SeekBackwardId or GlobalShortcuts.SeekForwardId &&
+                PlaybackShortcutsActive && _shortcuts.Matches(id, m.LParam))
+            {
+                RequestPlayback(id switch
+                {
+                    GlobalShortcuts.SeekBackwardId => PlaybackCommand.Backward,
+                    GlobalShortcuts.SeekForwardId => PlaybackCommand.Forward,
+                    _ => PlaybackCommand.Toggle
+                });
+            }
+            else if (_shortcuts.TryGetDirection(id, m.LParam, out int delta) &&
+                VideoShortcutsActive && _sourceStatus.Length == 0 && _addressForm == null &&
+                _activeView && _browserInput == null && !_shortcutSettingsOpen && !_closing && !_selectingCrop &&
+                _activePopup?.Visible != true && !Modal && !HasOpenDialog &&
                 Visible && WindowState == FormWindowState.Normal && _shortsContext is { } context)
-                _shortsWheel?.Navigate(context, delta);
+                _shortsWheel?.NavigateVideo(context, delta);
             m.Result = IntPtr.Zero;
             return;
         }
@@ -1064,7 +1260,10 @@ public sealed class PipWindow : Form
             return;
         }
         if (_settings is null) { base.WndProc(ref m); return; }
-        if (_webtoonClicks.TryHandle(ref m, IsWebtoonVideoPoint, DeliverWebtoonClick)) return;
+        if (_shortsSourcePid != 0 && _tabCloseClicks.TryHandle(ref m, IsWebtoonVideoPoint,
+            CloseBrowserTab, () => _shortsContext, middle: true)) return;
+        if (HandleShiftDrag(ref m)) return;
+        if (_webtoonClicks.TryHandle(ref m, IsWebtoonVideoPoint, DeliverWebtoonClick, () => _shortsContext)) return;
         if (m.Msg == WM_SIZING && _settings.KeepAspectRatio && !_settings.PositionLocked)
         {
             Size sourceSize = GetSourceSize();
@@ -1145,14 +1344,20 @@ public sealed class PipWindow : Form
         base.WndProc(ref m);
         if (m.Msg != WM_NCHITTEST || _settings.ClickThrough || m.Result.ToInt64() != HTCLIENT) return;
         if (_settings.PositionLocked) return;
-        var c = PointToClient(Cursor.Position);
+        long packed = m.LParam.ToInt64();
+        var cursor = new Point((short)(packed & 0xffff), (short)((packed >> 16) & 0xffff));
+        var c = PointToClient(cursor);
+        if (ToolbarHit(c) != ToolbarAction.None) return;
         if (c.Y >= ClientSize.Height - FooterHeight + 4 && c.Y < ClientSize.Height - 4)
         {
             m.Result = (IntPtr)HTCLIENT;
             return;
         }
         const int edge = 9;
-        bool left = c.X < edge, right = c.X >= ClientSize.Width - edge;
+        // A small PIP can place the entire sidebar icon inside the resize strip.
+        // Keep the corners and outer rim for resizing while controlling a page.
+        int side = c.Y >= edge && c.Y < ClientSize.Height - edge && IsWebtoonVideoPoint(cursor) ? 4 : edge;
+        bool left = c.X < side, right = c.X >= ClientSize.Width - side;
         bool top = c.Y < edge, bottom = c.Y >= ClientSize.Height - edge;
         int hit = top && left ? HTTOPLEFT : top && right ? HTTOPRIGHT
             : bottom && left ? HTBOTTOMLEFT : bottom && right ? HTBOTTOMRIGHT
@@ -1172,7 +1377,7 @@ public sealed class PipWindow : Form
 
     private void KeepWindowOnScreen()
     {
-        if (WindowState != FormWindowState.Normal) return;
+        if (WindowState != FormWindowState.Normal || (_ready && _settings.PositionLocked)) return;
         var area = GetSafeArea();
         int width = Math.Min(Width, area.Width);
         int height = Math.Min(Height, area.Height);
@@ -1186,15 +1391,18 @@ public sealed class PipWindow : Form
     // by constraining both dimensions together; never centers beyond screen bounds.
     protected override void OnMouseWheel(MouseEventArgs e)
     {
-        if (_settings.ShortsModeEnabled || _settings.WebtoonModeEnabled)
+        var modifier = WheelModifier();
+        if (_settings.WebtoonModeEnabled && modifier == Keys.None)
         {
             _shortsWheel?.Capture(PointToScreen(e.Location), e.Delta);
             return;
         }
         base.OnMouseWheel(e);
-        if (_settings.PositionLocked || WindowState != FormWindowState.Normal) return;
-        int steps = e.Delta / SystemInformation.MouseWheelScrollDelta;
-        if (steps == 0) return;
+        AdjustViewWheel(modifier, e.Delta);
+    }
+
+    private void ResizeByWheel(int steps)
+    {
         var area = GetSafeArea();
         // Two wheel detents now equal the previous single-detent zoom.
         double requested = Math.Pow(1.10, steps / 2.0);
@@ -1228,7 +1436,7 @@ public sealed class PipWindow : Form
         if (_selectingCrop || e.Button != MouseButtons.Left || IsDisposed || Disposing) return;
         try
         {
-            if (_gearButton.Contains(e.Location)) OpenSettings();
+            if (TryToolbarClick(e.Location)) return;
         }
         catch (Exception ex)
         {
@@ -1248,11 +1456,14 @@ public sealed class PipWindow : Form
     {
         if (_closing || _shortcutSettingsOpen || _selectingCrop) return;
         FlushGeometry();
+        CancelBrowserInput();
         _shortsWheel?.Stop();
+        ClearToolbarHover();
         _shortcutSettingsOpen = true;
         _shortcuts?.Clear();
         _visibilityShortcut?.Clear();
         _clickThroughShortcut?.Clear();
+        _sourceControlShortcut?.Clear();
         _cropRevision++;
         var before = new Rectangle(_settings.PipX, _settings.PipY, _settings.PipWidth, _settings.PipHeight);
         bool keepRatio = _settings.KeepAspectRatio;
@@ -1264,20 +1475,28 @@ public sealed class PipWindow : Form
         finally
         {
             _shortcutSettingsOpen = false;
-            var after = new Rectangle(_settings.PipX, _settings.PipY, _settings.PipWidth, _settings.PipHeight);
-            if (before != after && WindowState == FormWindowState.Normal)
-            {
-                Bounds = after;
-                KeepWindowOnScreen();
-            }
-            if (_settings.KeepAspectRatio && (!keepRatio || before != after)) MatchWindowToSourceRatio();
-            RefreshShortsInput();
-            RefreshWindowShortcuts();
-            _clickThroughReactivationArmed = _settings.ClickThrough && !ContainsFocus;
-            ApplyAppearance();
-            UpdateThumbnail();
-            Invalidate();
+            ResumeAfterSettings(before, keepRatio);
         }
+    }
+
+    private void ResumeAfterSettings(Rectangle before, bool keepRatio)
+    {
+        // The tray or the hidden-window timer can close the owner inside ShowDialog.
+        if (_closing || Disposing || IsDisposed || !IsHandleCreated) return;
+        var after = new Rectangle(_settings.PipX, _settings.PipY, _settings.PipWidth, _settings.PipHeight);
+        if (before != after && WindowState == FormWindowState.Normal)
+        {
+            Bounds = after;
+            KeepWindowOnScreen();
+        }
+        if (_settings.KeepAspectRatio && (!keepRatio || before != after)) MatchWindowToSourceRatio();
+        RefreshShortsInput();
+        RefreshWindowShortcuts();
+        _clickThroughReactivationArmed = _settings.ClickThrough && !ContainsFocus;
+        ApplyAppearance();
+        UpdateThumbnail();
+        UpdateDiscordPreview();
+        Invalidate();
     }
 
     private void DrawFooter(Graphics g)
@@ -1288,40 +1507,25 @@ public sealed class PipWindow : Form
         using var border = new Pen(Color.FromArgb(65, 65, 65));
         g.FillRectangle(background, 0, top, ClientSize.Width, FooterHeight);
         g.DrawLine(border, 0, top, ClientSize.Width, top);
-        _gearButton = new Rectangle(ClientSize.Width - 43, top + 3, 30, 28);
+        DrawToolbar(g, top, FooterHeight);
+        var bounds = new Rectangle(12, top + 1, Math.Max(0, _windowButton.Left - 20), FooterHeight - 2);
         var now = DateTime.Now;
-        if (_noticeUntil > now)
+        if (_noticeUntil > now || _sourceStatus.Length > 0)
         {
-            var bounds = new Rectangle(8, top + 1, _gearButton.Left - 16, FooterHeight - 2);
-            TextRenderer.DrawText(g, _notice, Font, bounds, Color.White,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+            TextRenderer.DrawText(g, _sourceStatus.Length > 0 ? _sourceStatus : _notice, Font, bounds, Color.White,
+                TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
         else
         {
             _displayedMinute = now.Ticks / TimeSpan.TicksPerMinute;
-            _headerClock.Draw(g, new Rectangle(48, top + 1, ClientSize.Width - 96, FooterHeight - 2),
-                now, _settings.ClockUse12Hour);
-        }
-        DrawSettingsGear(g, _gearButton);
-    }
-
-    private static void DrawSettingsGear(Graphics g, Rectangle rect)
-    {
-        using var pen = new Pen(Color.FromArgb(255, 56, 92), 2);
-        int cx = rect.Left + rect.Width / 2, cy = rect.Top + rect.Height / 2;
-        g.DrawEllipse(pen, cx - 9, cy - 9, 18, 18);
-        g.DrawEllipse(pen, cx - 3, cy - 3, 6, 6);
-        for (int i = 0; i < 8; i++)
-        {
-            double a = i * Math.PI / 4;
-            g.DrawLine(pen, cx + (int)(11 * Math.Cos(a)), cy + (int)(11 * Math.Sin(a)),
-                cx + (int)(14 * Math.Cos(a)), cy + (int)(14 * Math.Sin(a)));
+            _headerClock.Draw(g, bounds, now, _settings.ClockUse12Hour);
         }
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        _hiddenExitTimer.Dispose();
         if (_settings.AutoReconnect && _source != IntPtr.Zero && _shortsSourcePid != 0 && SourceIsCurrent())
         {
             // The active video may have changed since the browser was selected.
@@ -1338,10 +1542,12 @@ public sealed class PipWindow : Form
         _activeView = false;
         _saveDelay.Dispose();
         _webtoonForegroundHistory.Dispose();
+        _playbackPreview?.Dispose();
         _webtoonFocusRestore.Dispose();
         _shortcuts?.Dispose();
         _visibilityShortcut?.Dispose();
         _clickThroughShortcut?.Dispose();
+        _sourceControlShortcut?.Dispose();
         _shortsWheel?.Dispose();
         _shortsContext = null;
         _rightClickReleasePoll.Stop();
@@ -1350,7 +1556,6 @@ public sealed class PipWindow : Form
         _watch.Stop();
         _watch.Dispose();
         Unregister();
-        _headerClock.Dispose();
         base.OnFormClosed(e);
     }
 }

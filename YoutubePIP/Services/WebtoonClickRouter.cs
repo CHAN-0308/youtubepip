@@ -1,4 +1,4 @@
-﻿using System.Drawing;
+using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using YoutubePIP.Native;
@@ -11,41 +11,58 @@ internal sealed class WebtoonClickRouter
 {
     private Point? _down;
     private IntPtr _foreground;
-    internal bool TryHandle(ref Message message, Func<Point, bool> accepts, Action<Point, IntPtr> deliver)
+    private object? _context;
+    private bool _dragged;
+    internal bool TryHandle(ref Message message, Func<Point, bool> accepts, Action<Point, IntPtr> deliver, Func<object?>? context = null, bool middle = false)
     {
         if (message.Msg == 0x0215) // WM_CAPTURECHANGED: another window took capture
         {
+            if (_down != null) ShortsWheelTrace.Write("WEBTOON_CLICK cancelled=capture_lost");
             _down = null;
+            _context = null;
             return false;
         }
-        if (message.Msg is not (0x0201 or 0x0202 or 0x0203)) return false;
+        int downMessage = middle ? 0x0207 : 0x0201;
+        if ((message.Msg < downMessage || message.Msg > downMessage + 2) &&
+            (message.Msg != 0x0200 || _down == null)) return false;
+        // A focus/capture change can enqueue hover movement before the new
+        // press. Only motion with the matching button held belongs to a drag.
+        // The release position is still checked even without any move events.
+        if (message.Msg == 0x0200 && (message.WParam.ToInt64() & (middle ? 0x10 : 0x01)) == 0)
+            return false;
         long packed = message.LParam.ToInt64();
         var point = new Point((short)(packed & 0xffff), (short)((packed >> 16) & 0xffff));
         ClientToScreen(message.HWnd, ref point);
         if (_down is null && !accepts(point)) return false;
-        if (message.Msg is 0x0201 or 0x0203) // DOWN / DBLCLK represent a new press
+        int threshold = Math.Max(SystemInformation.DragSize.Width, (int)Math.Ceiling(8 * GetDpiForWindow(message.HWnd) / 96.0));
+        if (_down is Point origin && (Math.Abs(origin.X - point.X) > threshold || Math.Abs(origin.Y - point.Y) > threshold))
+            _dragged = true;
+        if (message.Msg == 0x0200) return false;
+        if (message.Msg == downMessage || message.Msg == downMessage + 2) // DOWN / DBLCLK represent a new press
         {
             _foreground = NativeMethods.GetForegroundWindow();
             _down = point;
+            _dragged = false;
+            _context = context?.Invoke();
             SetCapture(message.HWnd); // captures release outside the video without activating
             ShortsWheelTrace.Write($"WEBTOON_CLICK down foreground=0x{_foreground.ToInt64():X} pip=0x{message.HWnd.ToInt64():X}");
         }
         else
         {
             var down = _down;
+            bool sameContext = context == null || (_context != null && Equals(_context, context()));
             _down = null;
+            _context = null;
             if (GetCapture() == message.HWnd) ReleaseCapture();
-            var after = NativeMethods.GetForegroundWindow();
-            ShortsWheelTrace.Write($"WEBTOON_CLICK up before=0x{_foreground.ToInt64():X} after=0x{after.ToInt64():X}");
-            var tolerance = SystemInformation.DragSize;
-            if (down is Point start && accepts(point) &&
-                Math.Abs(start.X - point.X) <= tolerance.Width &&
-                Math.Abs(start.Y - point.Y) <= tolerance.Height)
-                deliver(point, _foreground);
+            string? reason = down == null ? "unpaired" : _dragged ? "drag" : !sameContext ? "source_changed" :
+                !accepts(point) || !accepts(down.Value) ? "outside_video" : null;
+            if (reason != null) ShortsWheelTrace.Write($"WEBTOON_CLICK cancelled={reason}");
+            else deliver(down!.Value, _foreground); // Aim at the press, not the final hand jitter.
         }
         message.Result = IntPtr.Zero;
         return true;
     }
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window, ref Point point);
     [DllImport("user32.dll")] private static extern IntPtr SetCapture(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr GetCapture();
