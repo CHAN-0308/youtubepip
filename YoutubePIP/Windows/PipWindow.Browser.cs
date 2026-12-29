@@ -105,6 +105,7 @@ public sealed partial class PipWindow
             {
                 _pageAccepted = _pageMissed = false;
                 await SendBrowserClick(context, point, screen, original, middle, pageOnly);
+                original = _clickForeground;
                 if (_afterSwitch is { } pending)
                 {
                     _afterSwitch = null;
@@ -160,8 +161,20 @@ public sealed partial class PipWindow
         using var request = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         _browserInput = request;
         var token = request.Token;
+        long started = Environment.TickCount64;
+        bool committed = false;
+        bool ForegroundMatches()
+        {
+            var current = NativeMethods.GetForegroundWindow();
+            if (current == original) return true;
+            if (middle || pageOnly || committed || current != Handle || original == context.Source ||
+                Environment.TickCount64 - started > 350) return false;
+            // The activation from this press may arrive during thumbnail warm-up.
+            _clickForeground = original = current;
+            return true;
+        }
         bool Current() => !token.IsCancellationRequested && _browserInput == request && BrowserCurrent(context) &&
-            NativeMethods.GetForegroundWindow() == original && GetShortsContext(point) == context &&
+            ForegroundMatches() && GetShortsContext(point) == context &&
             BrowserControls.TryMapScreen(context, point, out var mapped) && mapped == screen;
         try
         {
@@ -210,12 +223,11 @@ public sealed partial class PipWindow
                     return;
                 }
                 bool Confirm() => Current() && ShortsWheelController.FindRenderer(context.Source, screen) == renderer;
-                bool armed = false;
                 bool ArmRestore()
                 {
                     if (!Confirm()) return false;
-                    if (armed) return true;
-                    armed = true;
+                    if (committed) return true;
+                    committed = true;
                     // Snapshot focus and stacking immediately before dispatch,
                     // not while the browser is still resuming the document.
                     _ = _webtoonFocusRestore.WatchPageAsync(original, Handle, context.Source,
@@ -223,8 +235,11 @@ public sealed partial class PipWindow
                     return true;
                 }
                 _shortsWheel?.ExtendBrowserPreview();
-                var action = Task.Run(() => BrowserPageClick.Invoke(context, renderer, screen, original, token,
-                    () => (bool)Invoke((Func<bool>)ArmRestore), () => !_pagePresses.IsEmpty), token);
+                var initialForeground = original;
+                var pipWindow = Handle;
+                var action = Task.Run(() => BrowserPageClick.InvokePage(context, renderer, screen, initialForeground, token,
+                    () => (bool)Invoke((Func<bool>)ArmRestore), () => !_pagePresses.IsEmpty,
+                    middle || pageOnly ? IntPtr.Zero : pipWindow), token);
                 _pageWorker = action;
                 while (!action.IsCompleted && await Task.WhenAny(action, Task.Delay(150, token)) != action)
                 {

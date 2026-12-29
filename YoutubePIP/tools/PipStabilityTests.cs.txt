@@ -412,6 +412,12 @@ static class Tests
         AppSettings Draft() => (AppSettings)typeof(NewSettingsDialog).GetField("_draft", Hidden)!.GetValue(dialog)!;
         IEnumerable<Control> Children(Control parent) => parent.Controls.Cast<Control>().SelectMany(c => Children(c).Prepend(c));
         var top = Children(dialog).OfType<CheckBox>().Single(c => c.AccessibleName == "항상 위에 표시");
+        top.Checked = false;
+        var slider = Children(dialog).Single(c => c.AccessibleRole == AccessibleRole.Slider && c.AccessibleName == "불투명도");
+        slider.GetType().GetMethod("OnKeyDown", Hidden)!.Invoke(slider, new object[]{new KeyEventArgs(Keys.Left)});
+        Check(!Draft().AlwaysOnTop && Draft().OpacityPercent == 99 && live.AlwaysOnTop && live.OpacityPercent == 100,
+            "display switches and slider edit draft only");
+        Call("SelectSection", 1);
         var discord = Children(dialog).OfType<CheckBox>().Single(c => c.AccessibleName == "디스코드 백그라운드 영상 유지");
         var autoPause = Children(dialog).OfType<CheckBox>().Single(c => c.AccessibleName == "창 숨기기 시 영상 일시정지");
         Check(autoPause.Checked && live.PauseOnHide, "pause on hide switch enabled by default");
@@ -420,8 +426,6 @@ static class Tests
         Check(discord.Checked && live.KeepDiscordVideoActive, "Discord preview enabled by default");
         discord.Checked = false;
         Check(!Draft().KeepDiscordVideoActive && live.KeepDiscordVideoActive, "Discord toggle stays in draft");
-        top.Checked = false;
-        var slider = Children(dialog).Single(c => c.AccessibleRole == AccessibleRole.Slider && c.AccessibleName == "불투명도");
         var speed = Children(dialog).Single(c => c.AccessibleRole == AccessibleRole.Slider && c.AccessibleName == "조작 모드 스크롤 감도");
         void Change(Keys key) => speed.GetType().GetMethod("OnKeyDown", Hidden)!.Invoke(speed, new object[]{new KeyEventArgs(key)});
         Change(Keys.Right);
@@ -430,9 +434,6 @@ static class Tests
         Check(Draft().ScrollSensitivity == 200, "scroll speed maximum");
         Change(Keys.Home);
         Check(Draft().ScrollSensitivity == 50, "scroll speed minimum");
-        slider.GetType().GetMethod("OnKeyDown", Hidden)!.Invoke(slider, new object[]{new KeyEventArgs(Keys.Left)});
-        Check(!Draft().AlwaysOnTop && Draft().OpacityPercent == 99 && live.AlwaysOnTop && live.OpacityPercent == 100,
-            "display switches and slider edit draft only");
         Call("ResetDraft");
         Call("LoadBackup", backup);
         Check(Draft().ScrollSensitivity == 155 && Draft().OpacityPercent == 76 && live.OpacityPercent == 100 && !File.Exists(path), "import stays in draft");
@@ -667,6 +668,7 @@ static class Tests
             var sw = Stopwatch.StartNew();
             while(!settings.CropFromVideoFit && sw.ElapsedMilliseconds < 6000) Pump(15);
             var expected = new Rectangle(30, 70, 512, 288);
+            Check(pip.Bounds == beforeFit, "auto fit preserves window size and position");
             Check(settings.CropFromVideoFit && (Rectangle?)Call("CurrentCrop") == expected,
                 $"fit button mapped player to {settings.CropX},{settings.CropY} {settings.CropWidth}x{settings.CropHeight}");
             pip.Refresh();
@@ -683,6 +685,10 @@ static class Tests
             ClickFit();
             Check(!settings.CropFromVideoFit && Call("CurrentCrop") == null && pip.Bounds == beforeFit,
                 "fit restore returns to whole source and exact original bounds");
+            Call("ApplyCrop", new Rectangle(32, 25, 150, 360), true);
+            Check(pip.Bounds == beforeFit, "portrait fit preserves viewport");
+            ClickFit();
+            Check(pip.Bounds == beforeFit && !settings.CropFromVideoFit, "portrait fit undo preserves viewport");
             ClickFit();
             WaitForFit();
             Check(settings.CropFromVideoFit && (Rectangle?)Call("CurrentCrop") == expected, "fit button can fit again");

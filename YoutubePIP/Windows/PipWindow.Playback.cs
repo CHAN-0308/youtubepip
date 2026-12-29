@@ -11,16 +11,19 @@ public sealed partial class PipWindow
     private Task _playbackTail = Task.CompletedTask;
     private int _playbackPending;
     private bool _playbackPaused;
+    private PausedVideo? _pausedByHide;
 
     private void RequestPlayback(PlaybackCommand command)
     {
         bool hiding = command == PlaybackCommand.Pause;
+        bool restoring = command == PlaybackCommand.Resume;
+        if (hiding) _pausedByHide = null;
         if (_shortsSourcePid == 0)
         {
-            if (!hiding) ShowNotice("유튜브가 열린 브라우저를 선택하세요.");
+            if (!hiding && !restoring) ShowNotice("유튜브가 열린 브라우저를 선택하세요.");
             return;
         }
-        if (!hiding && _playbackPending >= 6) return;
+        if (!hiding && !restoring && _playbackPending >= 6) return;
 
         var context = new ShortsWheelContext(_source, _sourcePid, Rectangle.Empty, Rectangle.Empty, _sourceGeneration);
         bool Current() => !_closing && !IsDisposed && IsHandleCreated && _sourceGeneration == context.Generation &&
@@ -38,9 +41,18 @@ public sealed partial class PipWindow
             {
                 await previous;
                 if (!Current()) return;
+                // A quick restore may be queued while the pause is still being
+                // confirmed. Consume its result once, in the same serial queue.
+                var resume = restoring ? _pausedByHide : null;
+                if (restoring)
+                {
+                    _pausedByHide = null;
+                    if (!_settings.PauseOnHide || resume?.Context != context) return;
+                }
                 using var timeout = new CancellationTokenSource(2800);
                 var token = timeout.Token;
-                while (_browserInput != null || _shortsWheel?.WorkerBusy == true || _pageWorker is { IsCompleted: false })
+                bool seek = command is PlaybackCommand.Backward or PlaybackCommand.Forward;
+                while ((seek && YouTubePlayback.ModifiersDown()) || _browserInput != null || _shortsWheel?.WorkerBusy == true || _pageWorker is { IsCompleted: false })
                 {
                     await Task.Delay(30, token);
                     if (!Current()) return;
@@ -65,11 +77,15 @@ public sealed partial class PipWindow
                 }
 
                 bool? paused = null;
+                PausedVideo? stopped = null;
                 var action = Task.Run(() => YouTubePlayback.Execute(context, command, original, token,
-                    () => (bool)Invoke((Func<bool>)Confirm), out paused), token);
-                _pageWorker = action;
+                    () => (bool)Invoke((Func<bool>)Confirm), resume, out paused, out stopped), token);
+                // Reading the play icon never sends input or acquires an activation
+                // guard. A slow provider query must not block a subsequent page click.
+                if (command != PlaybackCommand.Inspect) _pageWorker = action;
                 if (await action.WaitAsync(token))
                 {
+                    if (hiding && _sourceGeneration == context.Generation) _pausedByHide = stopped;
                     if (paused.HasValue && Current() && _playbackPaused != paused.Value)
                     {
                         _playbackPaused = paused.Value;
@@ -82,7 +98,10 @@ public sealed partial class PipWindow
             catch (OperationCanceledException) { }
             catch (Exception ex) { CrashLogger.Record(ex, "유튜브 재생 제어"); }
             finally { _playbackPending--; }
-            if (!hiding && command != PlaybackCommand.Inspect && Current()) ShowNotice("유튜브 재생 컨트롤을 확인할 수 없습니다.");
+            if (!hiding && !restoring && command != PlaybackCommand.Inspect && Current())
+                ShowNotice(command is PlaybackCommand.Forward or PlaybackCommand.Backward
+                    ? "영상 이동 키를 전달할 수 없습니다."
+                    : "유튜브 재생 컨트롤을 확인할 수 없습니다.");
         });
     }
 }

@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Forms;
@@ -64,6 +64,24 @@ static class Tests
             "menu exit ignores late repaint and disposes the window once");
     }
 
+    static void CheckPlaybackIdentity()
+    {
+        var context = App.GetType("YoutubePIP.Services.ShortsWheelContext")!;
+        var session = App.GetType("YoutubePIP.Services.PausedVideo")!;
+        object Source(long generation) => Activator.CreateInstance(context, (IntPtr)12, 42u,
+            System.Drawing.Rectangle.Empty, System.Drawing.Rectangle.Empty, generation)!;
+        const string address = "https://www.youtube.com/watch?v=first";
+        var paused = Activator.CreateInstance(session, Source(10), address, new[]{1,2}, new[]{3,4})!;
+        bool Match(long generation = 10, string url = address, int tab = 2, int player = 4) =>
+            (bool)session.GetMethod("Matches", Hidden)!.Invoke(paused,
+                new object[]{Source(generation), url, new[]{1, tab}, new[]{3, player}})!;
+        Check(Match(), "resume accepts the original video");
+        Check(!Match(11), "resume rejects a new source generation");
+        Check(!Match(url: address + "2"), "resume rejects a different video");
+        Check(!Match(tab: 5), "resume rejects another tab with the same address");
+        Check(!Match(player: 6), "resume rejects a replaced player");
+    }
+
     static void CheckHiddenExit()
     {
         // Exercise the real PIP as a child of an off-screen panel, without showing a desktop window.
@@ -115,6 +133,7 @@ static class Tests
         try
         {
             CheckExitRepaint();
+            CheckPlaybackIdentity();
             CheckHiddenExit();
             var settings = new AppSettings(); Check(settings.HideWindowShortcut == 0, "hide shortcut defaults to unassigned");
             var popupType = App.GetType("YoutubePIP.Windows.NewSettingsPopup")!;

@@ -12,11 +12,21 @@ internal static class BrowserPageClick
     // The first hit after restoring the thumbnail can still return the host
     // instead of the document. Only retry discovery, never the actual action.
     internal static bool Invoke(ShortsWheelContext context, IntPtr renderer, Point point,
-        IntPtr original, CancellationToken token, Func<bool> confirm, Func<bool> hasPendingPress)
+        IntPtr original, CancellationToken token, Func<bool> confirm, Func<bool> hasPendingPress) =>
+        InvokePage(context, renderer, point, original, token, confirm, hasPendingPress, IntPtr.Zero);
+
+    internal static bool InvokePage(ShortsWheelContext context, IntPtr renderer, Point point,
+        IntPtr original, CancellationToken token, Func<bool> confirm, Func<bool> hasPendingPress, IntPtr pip)
     {
         long start = Environment.TickCount64;
         long deadline = start + 900;
-        bool Current() => !token.IsCancellationRequested && NativeMethods.GetForegroundWindow() == original &&
+        bool HasForeground()
+        {
+            var active = NativeMethods.GetForegroundWindow();
+            if (pip != IntPtr.Zero && active == pip) original = pip;
+            return active == original;
+        }
+        bool Current() => !token.IsCancellationRequested && HasForeground() &&
             SourceInputTarget.IsCurrent(context) && SourceInputTarget.BelongsToSource(context, renderer) &&
             ShortsWheelController.FindRenderer(context.Source, point) == renderer;
         bool requestedDocument = false, refreshed = false;

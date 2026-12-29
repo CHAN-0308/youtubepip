@@ -19,18 +19,29 @@ public sealed class NewSettingsDialog : Form
     private readonly SettingsStore _store;
     private AppSettings _baseline, _draft;
     private readonly HashSet<string> _edited = new();
-    private readonly Panel _detail = new() { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(22, 8, 22, 12), BackColor = Color.White };
+    private readonly Panel _detail = new() { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(30, 20, 30, 16), BackColor = Color.White };
     private readonly TableLayoutPanel _content = new() { AutoSize = true, ColumnCount = 1, Dock = DockStyle.Top, Margin = Padding.Empty };
     private readonly Label _status = new() { AutoSize = true, ForeColor = Muted, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Button _save = new NewSettingsButton(), _cancel = new NewSettingsButton();
     private static AppSettings Copy(AppSettings value) => JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(value))!;
     private static PropertyInfo Property(string name) => typeof(AppSettings).GetProperty(name)!;
 
+    private int _selected;
+    private readonly List<NewSettingsButton> _items = new();
+    private readonly (string Title, Action Render)[] _pages;
+
     public NewSettingsDialog(AppSettings settings, SettingsStore store)
     {
         _store = store;
         _live = settings; _baseline = Copy(settings); _draft = Copy(settings);
-        Text = "YoutubePIP · 설정"; ClientSize = new Size(560, 686); MinimumSize = new Size(480, 380);
+        _pages = new (string, Action)[]
+        {
+            ("화면과 시계", BuildDisplayPage),
+            ("재생과 조작", BuildPlaybackPage),
+            ("시작 및 복원", BuildStartupPage),
+            ("설정 관리", BuildStoragePage)
+        };
+        Text = "YoutubePIP · 설정"; ClientSize = new Size(900, 680); MinimumSize = new Size(680, 450);
         StartPosition = FormStartPosition.CenterParent; AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.None; Padding = new Padding(1); DoubleBuffered = true;
         MaximizedBounds = Screen.FromControl(this).WorkingArea;
@@ -41,7 +52,7 @@ public sealed class NewSettingsDialog : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.Controls.Add(BuildTitleBar(), 0, 0);
-        root.Controls.Add(_detail, 0, 1);
+        root.Controls.Add(BuildNavigation(), 0, 1);
         _content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _detail.Controls.Add(_content);
         var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(20, 10, 20, 10), ColumnCount = 2, RowCount = 1, BackColor = Surface, Margin = Padding.Empty };
@@ -60,6 +71,7 @@ public sealed class NewSettingsDialog : Form
         {
             if (!TopLevel) return;
             var area = Screen.FromControl(Owner ?? this).WorkingArea;
+            MinimumSize = new Size(Math.Min(MinimumSize.Width, area.Width - 24), Math.Min(MinimumSize.Height, area.Height - 24));
             Size = new Size(Math.Min(Width, area.Width - 24), Math.Min(Height, area.Height - 24));
             Location = new Point(Math.Clamp(Left, area.Left, Math.Max(area.Left, area.Right - Width)),
                 Math.Clamp(Top, area.Top, Math.Max(area.Top, area.Bottom - Height)));
@@ -123,13 +135,13 @@ public sealed class NewSettingsDialog : Form
             using var pen = new Pen(Color.FromArgb(234, 234, 234));
             e.Graphics.DrawLine(pen, start, heading.Height / 2, heading.Width, heading.Height / 2);
         };
-        heading.Margin = new Padding(0, 9, 0, 5);
+        heading.Margin = new Padding(0, 12, 0, 7);
         AddContent(heading);
     }
 
     private static TableLayoutPanel Pair(bool equal = false)
     {
-        var row = new TableLayoutPanel { AutoSize = true, RowCount = 1, ColumnCount = 2, Margin = Padding.Empty };
+        var row = new TableLayoutPanel { AutoSize = true, RowCount = 1, ColumnCount = 2, Margin = new Padding(0, 3, 0, 3) };
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, equal ? 50 : 100));
         row.ColumnStyles.Add(new ColumnStyle(equal ? SizeType.Percent : SizeType.AutoSize, 50));
         return row;
@@ -230,8 +242,49 @@ public sealed class NewSettingsDialog : Form
         UpdateState(_edited.Count == 0 ? "기존 설정과 같습니다." : "가져온 내용을 확인한 뒤 저장하세요.");
     }
 
-    private void BuildSettings()
+    private Control BuildNavigation()
     {
+        var body = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 202));
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        var sidebar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, BackColor = Surface, Margin = Padding.Empty, Padding = new Padding(12, 16, 0, 8),
+            FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true
+        };
+        for (int i = 0; i < _pages.Length; i++)
+        {
+            int index = i;
+            var button = ActionButton(_pages[i].Title, () => SelectSection(index));
+            button.Dock = DockStyle.None;
+            button.Size = new Size(174, 46);
+            _items.Add(button);
+            sidebar.Controls.Add(button);
+        }
+        sidebar.Controls.Add(new Panel { Width = 174, Height = 1, Margin = new Padding(0, 15, 0, 15), BackColor = Border });
+        var shortcuts = ActionButton("단축키 설정", OpenShortcuts);
+        shortcuts.Dock = DockStyle.None;
+        shortcuts.BackColor = Color.White;
+        shortcuts.Size = new Size(174, 46);
+        sidebar.Controls.Add(shortcuts);
+        body.Controls.Add(sidebar, 0, 0);
+        body.Controls.Add(_detail, 1, 0);
+        return body;
+    }
+
+    private void BuildSettings() => SelectSection(_selected);
+
+    private void SelectSection(int index)
+    {
+        _selected = index;
+        for (int i = 0; i < _items.Count; i++)
+        {
+            _items[i].Selected = i == index;
+            _items[i].AccessibleDescription = i == index ? "현재 항목" : "";
+            _items[i].Invalidate();
+        }
+        _detail.AutoScrollPosition = Point.Empty;
         _content.SuspendLayout();
         try
         {
@@ -239,72 +292,102 @@ public sealed class NewSettingsDialog : Form
             _content.Controls.Clear();
             _content.RowStyles.Clear();
             _content.RowCount = 0;
-            Heading("화면 설정");
-            Toggle("항상 위에 표시", nameof(AppSettings.AlwaysOnTop));
-            Toggle("원본 비율 유지", nameof(AppSettings.KeepAspectRatio));
-            Toggle("위치 및 크기 잠금", nameof(AppSettings.PositionLocked));
-            Toggle("클릭스루", nameof(AppSettings.ClickThrough));
-            Toggle("창 숨기기 시 영상 일시정지", nameof(AppSettings.PauseOnHide));
-            AddContent(TextLabel("PIP를 숨기면 선택한 창의 유튜브 영상을 멈춥니다. 다시 표시해도 자동 재생하지 않습니다.", 9, false, Muted));
-            Toggle("디스코드 백그라운드 영상 유지", nameof(AppSettings.KeepDiscordVideoActive));
-            AddContent(TextLabel("원본 창이 가려져도 화면공유를 재생합니다. GPU 사용량이 늘 수 있습니다.", 9, false, Muted));
-            Toggle("시작할 때 마지막 PIP 크기 복원", nameof(AppSettings.RestorePipSize));
-            Toggle("시작할 때 마지막 브라우저 연결", nameof(AppSettings.AutoReconnect));
-            Toggle("브라우저 재연결 시 마지막 영역 복원", nameof(AppSettings.RestoreLastCrop));
-            Toggle("브라우저 재연결 시 조작 모드 복원", nameof(AppSettings.RestoreSourceControl));
-            PercentRow("불투명도", nameof(AppSettings.OpacityPercent), 10, 100, 1);
-            PercentRow("조작 모드 스크롤 감도", nameof(AppSettings.ScrollSensitivity), 50, 200, 5);
-            Heading("시계 표시");
-            var clock24 = new NewSettingsButton { Text = "24시간제 · 19:30", AccessibleName = "24시간제", Width = 210, Height = 42, BackColor = Surface, Selected = !_draft.ClockUse12Hour };
-            var clock12 = new NewSettingsButton { Text = "12시간제 · 오후 7:30", AccessibleName = "12시간제", Width = 230, Height = 42, BackColor = Surface, Selected = _draft.ClockUse12Hour };
-            void SelectClockFormat(bool use12Hour)
-            {
-                Edit(nameof(AppSettings.ClockUse12Hour), use12Hour);
-                clock24.Selected = !use12Hour; clock12.Selected = use12Hour;
-                clock24.AccessibleDescription = !use12Hour ? "선택됨" : "";
-                clock12.AccessibleDescription = use12Hour ? "선택됨" : "";
-                clock24.Invalidate(); clock12.Invalidate();
-            }
-            clock24.AccessibleDescription = !_draft.ClockUse12Hour ? "선택됨" : "";
-            clock12.AccessibleDescription = _draft.ClockUse12Hour ? "선택됨" : "";
-            clock24.Click += (_, _) => SelectClockFormat(false);
-            clock12.Click += (_, _) => SelectClockFormat(true);
-            Buttons(clock24, clock12);
-            Heading("단축키 및 설정 관리");
-            var open=new NewSettingsButton{Text="설정 파일 열기",Height=44,BackColor=Surface,AccessibleName="설정 파일 열기"};
-            open.Click+=(_,_)=>
-            {
-                try
-                {
-                    if(!System.IO.File.Exists(_store.FilePath)){UpdateState("저장된 설정 파일이 없습니다. 먼저 변경사항을 저장하세요.");return;}
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("notepad.exe",$"\"{_store.FilePath}\""){UseShellExecute=true});
-                }
-                catch(Exception ex){UpdateState("설정 파일 열기 실패 · "+ex.Message);}
-            };
-            var shortcuts=new NewSettingsButton{Text="단축키 설정",Height=44,BackColor=Surface,AccessibleName="단축키 설정"};
-            shortcuts.Click+=(_,_)=>
-            {
-                var local=Copy(_draft);using var popup=new NewSettingsPopup("단축키 설정"){TopMost=TopMost};popup.AddShortcuts(local);
-                if(popup.ShowDialog(this)!=DialogResult.OK)return;
-                Edit(nameof(AppSettings.ClickThroughShortcut), local.ClickThroughShortcut);
-                Edit(nameof(AppSettings.HideWindowShortcut), local.HideWindowShortcut);
-                Edit(nameof(AppSettings.SourceControlShortcut), local.SourceControlShortcut);
-                Edit(nameof(AppSettings.ShortcutsEnabled), local.ShortcutsEnabled);
-                Edit(nameof(AppSettings.VideoShortcutsInNormalMode), local.VideoShortcutsInNormalMode);
-                Edit(nameof(AppSettings.PlayPauseShortcut), local.PlayPauseShortcut);
-                Edit(nameof(AppSettings.SeekBackwardShortcut), local.SeekBackwardShortcut);
-                Edit(nameof(AppSettings.SeekForwardShortcut), local.SeekForwardShortcut);
-                Edit(nameof(AppSettings.ShortsNextShortcut), local.ShortsNextShortcut);
-                Edit(nameof(AppSettings.ShortsPreviousShortcut), local.ShortsPreviousShortcut);
-            };
-            shortcuts.Margin = new Padding(0, 3, 0, 3);
-            AddContent(shortcuts);
-            Buttons(ActionButton("설정 내보내기", ExportSettings), ActionButton("설정 가져오기", ImportSettings));
-            var reset = new NewSettingsButton { Text = "전체 초기화", AccessibleName = "전체 설정 초기화", Height = 44, BackColor = Surface };
-            reset.Click += (_, _) => ResetAllDraft();
-            Buttons(open, reset);
+            _pages[index].Render();
         }
         finally { _content.ResumeLayout(true); }
+    }
+
+    private void PageTitle() => AddContent(TextLabel(_pages[_selected].Title, 19, true));
+
+    private void BuildDisplayPage()
+    {
+        PageTitle();
+        Heading("PIP 창");
+        Toggle("항상 위에 표시", nameof(AppSettings.AlwaysOnTop));
+        Toggle("원본 비율 유지", nameof(AppSettings.KeepAspectRatio));
+        Toggle("위치 및 크기 잠금", nameof(AppSettings.PositionLocked));
+        Toggle("클릭스루", nameof(AppSettings.ClickThrough));
+        PercentRow("불투명도", nameof(AppSettings.OpacityPercent), 10, 100, 1);
+        Heading("시계 표시");
+        var clock24 = new NewSettingsButton { Text = "24시간제 · 19:30", AccessibleName = "24시간제", Width = 210, Height = 42, BackColor = Surface, Selected = !_draft.ClockUse12Hour };
+        var clock12 = new NewSettingsButton { Text = "12시간제 · 오후 7:30", AccessibleName = "12시간제", Width = 230, Height = 42, BackColor = Surface, Selected = _draft.ClockUse12Hour };
+        void SelectClockFormat(bool use12Hour)
+        {
+            Edit(nameof(AppSettings.ClockUse12Hour), use12Hour);
+            clock24.Selected = !use12Hour; clock12.Selected = use12Hour;
+            clock24.AccessibleDescription = !use12Hour ? "선택됨" : "";
+            clock12.AccessibleDescription = use12Hour ? "선택됨" : "";
+            clock24.Invalidate(); clock12.Invalidate();
+        }
+        clock24.AccessibleDescription = !_draft.ClockUse12Hour ? "선택됨" : "";
+        clock12.AccessibleDescription = _draft.ClockUse12Hour ? "선택됨" : "";
+        clock24.Click += (_, _) => SelectClockFormat(false);
+        clock12.Click += (_, _) => SelectClockFormat(true);
+        Buttons(clock24, clock12);
+    }
+
+    private void BuildPlaybackPage()
+    {
+        PageTitle();
+        Heading("백그라운드 재생");
+        Toggle("창 숨기기 시 영상 일시정지", nameof(AppSettings.PauseOnHide));
+        AddContent(TextLabel("PIP를 다시 표시하면 숨길 때 멈춘 유튜브 영상만 이어서 재생합니다.", 9, false, Muted));
+        Toggle("디스코드 백그라운드 영상 유지", nameof(AppSettings.KeepDiscordVideoActive));
+        AddContent(TextLabel("원본 창이 가려져도 화면공유를 재생합니다. GPU 사용량이 늘 수 있습니다.", 9, false, Muted));
+        Heading("마우스 휠");
+        PercentRow("조작 모드 스크롤 감도", nameof(AppSettings.ScrollSensitivity), 50, 200, 5);
+        AddContent(TextLabel("100%가 기본 감도입니다. 값을 높이면 한 번에 더 많이 스크롤합니다.", 9, false, Muted));
+    }
+
+    private void BuildStartupPage()
+    {
+        PageTitle();
+        Heading("시작할 때");
+        Toggle("시작할 때 마지막 PIP 크기 복원", nameof(AppSettings.RestorePipSize));
+        Toggle("시작할 때 마지막 브라우저 연결", nameof(AppSettings.AutoReconnect));
+        Heading("브라우저를 다시 연결할 때");
+        Toggle("브라우저 재연결 시 마지막 영역 복원", nameof(AppSettings.RestoreLastCrop));
+        Toggle("브라우저 재연결 시 조작 모드 복원", nameof(AppSettings.RestoreSourceControl));
+    }
+
+    private void OpenShortcuts()
+    {
+        var local = Copy(_draft);
+        using var popup = new NewSettingsPopup("단축키 설정") { TopMost = TopMost };
+        popup.AddShortcuts(local);
+        if (popup.ShowDialog(this) != DialogResult.OK) return;
+        Edit(nameof(AppSettings.ClickThroughShortcut), local.ClickThroughShortcut);
+        Edit(nameof(AppSettings.HideWindowShortcut), local.HideWindowShortcut);
+        Edit(nameof(AppSettings.SourceControlShortcut), local.SourceControlShortcut);
+        Edit(nameof(AppSettings.ShortcutsEnabled), local.ShortcutsEnabled);
+        Edit(nameof(AppSettings.VideoShortcutsInNormalMode), local.VideoShortcutsInNormalMode);
+        Edit(nameof(AppSettings.PlayPauseShortcut), local.PlayPauseShortcut);
+        Edit(nameof(AppSettings.SeekBackwardShortcut), local.SeekBackwardShortcut);
+        Edit(nameof(AppSettings.SeekForwardShortcut), local.SeekForwardShortcut);
+        Edit(nameof(AppSettings.ShortsNextShortcut), local.ShortsNextShortcut);
+        Edit(nameof(AppSettings.ShortsPreviousShortcut), local.ShortsPreviousShortcut);
+    }
+
+    private void BuildStoragePage()
+    {
+        PageTitle();
+        Heading("백업 및 복원");
+        AddContent(TextLabel("가져온 설정은 변경사항 저장을 누르면 적용됩니다.", 9, false, Muted));
+        Buttons(ActionButton("설정 내보내기", ExportSettings), ActionButton("설정 가져오기", ImportSettings));
+        Heading("설정 파일 및 초기화");
+        var open=new NewSettingsButton{Text="설정 파일 열기",Height=44,BackColor=Surface,AccessibleName="설정 파일 열기"};
+        open.Click+=(_,_)=>
+        {
+            try
+            {
+                if(!System.IO.File.Exists(_store.FilePath)){UpdateState("저장된 설정 파일이 없습니다. 먼저 변경사항을 저장하세요.");return;}
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("notepad.exe",$"\"{_store.FilePath}\""){UseShellExecute=true});
+            }
+            catch(Exception ex){UpdateState("설정 파일 열기 실패 · "+ex.Message);}
+        };
+        var reset = new NewSettingsButton { Text = "전체 초기화", AccessibleName = "전체 설정 초기화", Height = 44, BackColor = Surface };
+        reset.Click += (_, _) => ResetAllDraft();
+        Buttons(open, reset);
     }
 
     private void AddContent(Control control)

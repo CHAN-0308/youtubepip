@@ -57,7 +57,14 @@ internal sealed class WebtoonClickRouter
             string? reason = down == null ? "unpaired" : _dragged ? "drag" : !sameContext ? "source_changed" :
                 !accepts(point) || !accepts(down.Value) ? "outside_video" : null;
             if (reason != null) ShortsWheelTrace.Write($"WEBTOON_CLICK cancelled={reason}");
-            else deliver(down!.Value, _foreground); // Aim at the press, not the final hand jitter.
+            else
+            {
+                // Windows may finish activating the PIP between DOWN and UP.
+                // Only the actual PIP can replace the press-time foreground.
+                var current = NativeMethods.GetForegroundWindow();
+                var foreground = !middle && current == message.HWnd ? current : _foreground;
+                deliver(down!.Value, foreground);
+            }
         }
         message.Result = IntPtr.Zero;
         return true;

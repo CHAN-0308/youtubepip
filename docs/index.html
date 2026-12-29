@@ -4,24 +4,95 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>YoutubePIP | YouTube PIP 유튜브 화면 속 화면 프로그램</title>
-<meta name="description" content="YoutubePIP는 유튜브 영상이나 다른 창의 원하는 영역을 작은 창으로 띄우는 Windows용 PIP 프로그램입니다. 화면 속 화면으로 영상을 보며 다른 작업을 해보세요.">
+<meta name="description" content="YoutubePIP는 유튜브 영상이나 다른 창의 원하는 영역을 작은 창으로 띄우는 Windows용 화면 속 화면 프로그램입니다. 영상 자동 맞춤, 재생 단축키, 숨김 후 이어 보기를 지원합니다.">
 <link rel="canonical" href="https://chan-0308.github.io/youtubepip/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="YoutubePIP | 유튜브 PIP 화면 속 화면 프로그램">
-<meta property="og:description" content="유튜브 영상과 다른 창의 원하는 영역을 작은 창으로 띄우는 Windows용 PIP 프로그램">
+<meta property="og:description" content="유튜브 영상을 작업 창 위에 띄우고 PIP에서 재생과 앞뒤 이동을 제어하세요. Windows x64용 실행 파일 하나로 시작할 수 있습니다.">
 <meta property="og:url" content="https://chan-0308.github.io/youtubepip/">
 <meta property="og:image" content="https://chan-0308.github.io/youtubepip/pip-overview.svg">
 <style>
-body{margin:0;background:#f6f8fc;color:#18243b;font:16px/1.7 system-ui,sans-serif} main{max-width:880px;margin:auto;padding:3rem 1.5rem} h1,h2{line-height:1.25} h1{font-size:clamp(2rem,5vw,3.5rem)} a{color:#174cc4} .buttons{display:flex;gap:1rem;flex-wrap:wrap;margin:1.5rem 0} .buttons a{background:#174cc4;color:white;padding:.7rem 1rem;border-radius:.6rem;text-decoration:none;font-weight:700} img{width:100%;height:auto;border-radius:1rem} section{margin-top:3rem} footer{margin-top:4rem;color:#536077}
+body{margin:0;background:#f6f8fc;color:#18243b;font:16px/1.7 system-ui,sans-serif;word-break:keep-all;overflow-wrap:anywhere}
+main{max-width:880px;margin:auto;padding:3rem 1.5rem}
+h1,h2{line-height:1.25;text-wrap:balance}
+h1{font-size:clamp(2rem,5vw,3.5rem);margin:.35em 0}
+a{color:#174cc4;text-underline-offset:.2em}
+a:focus-visible{outline:3px solid #18243b;outline-offset:4px}
+.platform{margin:0;color:#536077}
+.platform strong{color:#174cc4}
+.buttons{display:flex;gap:1rem;flex-wrap:wrap;margin:1.5rem 0}
+.buttons a{background:#174cc4;color:white;padding:.7rem 1rem;border-radius:.6rem;text-decoration:none;font-weight:700;text-align:center}
+.buttons a:hover{background:#103b9e}
+img{display:block;width:100%;height:auto;border-radius:1rem}
+section{margin-top:3rem}
+ol{padding-left:1.5rem}
+li{padding-left:.3rem;margin:.65rem 0}
+li::marker{font-weight:700;color:#174cc4}
+dl{margin:0}
+dl div{display:grid;grid-template-columns:9rem 1fr;gap:1rem;padding:1rem 0;border-top:1px solid #d8dfec}
+dt{font-weight:700}
+dd{margin:0}
+kbd{font:600 .9em system-ui,sans-serif;background:white;border:1px solid #c6d0e3;border-radius:.3rem;padding:.05em .45em}
+footer{margin-top:4rem;color:#536077}
+@media(max-width:600px){
+  main{padding:2rem 1.15rem}
+  .platform{font-size:.9rem}
+  h1{font-size:min(9.5vw,2rem)}
+  h1 span{display:none}
+  h1 strong{display:block;font-weight:inherit}
+  .buttons{flex-direction:column;gap:.65rem}
+  dl div{grid-template-columns:1fr;gap:.3rem}
+  section,footer{margin-top:2rem}
+}
 </style>
 </head>
 <body>
 <main>
-<header><p>Windows x64 · Picture-in-Picture</p><h1>YoutubePIP: 유튜브 PIP 화면 속 화면</h1><p>유튜브 영상이나 다른 창에서 원하는 부분을 골라 작은 창으로 작업 화면 위에 띄워 보세요. 강의를 보며 필기하거나 쇼츠와 웹툰을 작은 창에서 볼 수 있습니다.</p>
-<nav class="buttons" aria-label="프로젝트 링크"><a href="https://github.com/CHAN-0308/youtubepip/blob/main/YoutubePIPv3.exe?raw=true">Windows 실행 파일 받기</a><a href="https://github.com/CHAN-0308/youtubepip">GitHub 저장소와 사용 설명</a></nav></header>
-<img src="pip-overview.svg" alt="브라우저의 영상 영역을 선택해 작업 창 위에 작게 띄우는 사용 예">
-<section><h2>유튜브 화면 속 화면으로 함께 작업하기</h2><p>YoutubePIP는 유튜브 PIP뿐 아니라 다른 창의 원하는 영역도 작은 창으로 보여주는 Windows 프로그램입니다. PIP 창을 이동하고 크기를 조절할 수 있으며, 영상 자동 맞춤과 조작 모드를 지원합니다.</p></section>
-<section><h2>빠른 시작</h2><ol><li>Windows x64 실행 파일을 받아 실행합니다. .NET 런타임이 포함되어 있어 별도 설치가 필요 없습니다.</li><li>유튜브를 연 다음 PIP 화면을 우클릭하고 창 선택에서 브라우저 창을 고릅니다.</li><li>원본 창에 플레이어 전체가 보이도록 한 뒤 영상 자동 맞춤을 누릅니다. PIP 창을 드래그해 이동하고 휠로 크기를 조절하세요.</li></ol><p>영역 선택, 모드별 조작과 주의사항은 <a href="https://github.com/CHAN-0308/youtubepip#readme">README 사용 설명</a>을 확인하세요.</p></section>
+<header>
+  <p class="platform"><strong>v3.8.0</strong> · Windows x64 · Picture-in-Picture</p>
+  <h1>YoutubePIP <span>·</span> <strong>유튜브 화면 속 화면</strong></h1>
+  <p>유튜브 영상이나 다른 창의 원하는 부분만 골라 작업 화면 위에 띄워 보세요. 강의를 보며 필기하다가 놓친 부분은 PIP에서 바로 되돌려 볼 수 있습니다.</p>
+  <nav class="buttons" aria-label="프로젝트 링크">
+    <a href="https://github.com/CHAN-0308/youtubepip/blob/main/YoutubePIPv3.exe?raw=true">Windows 실행 파일 받기</a>
+    <a href="https://github.com/CHAN-0308/youtubepip#readme">GitHub 사용 설명서</a>
+  </nav>
+</header>
+<img src="pip-overview.svg" width="960" height="294" alt="브라우저에서 강의 영상만 골라 필기 창 위에 작게 띄운 모습">
+<section>
+  <h2>빠른 시작</h2>
+  <ol>
+    <li><strong>YoutubePIPv3.exe</strong>를 실행하세요. .NET 런타임이 포함되어 있어 따로 설치할 필요가 없습니다.</li>
+    <li>유튜브를 열고 PIP 화면을 우클릭한 뒤 <strong>창 선택</strong>에서 브라우저 창을 고르세요.</li>
+    <li>원본 창에 플레이어 전체가 보이도록 한 뒤 PIP 하단의 <strong>영상 자동 맞춤</strong>을 누르세요. 같은 버튼을 다시 누르면 이전 영역으로 돌아갑니다.</li>
+    <li>기본 모드에서는 PIP를 드래그해 옮기고 휠로 크기를 조절하세요. <strong>조작 모드</strong>를 켜면 PIP 안에서 원본 창의 버튼을 누르거나 스크롤할 수 있습니다.</li>
+  </ol>
+  <p>영상 외에 다른 부분을 보려면 PIP를 우클릭하고 <strong>영역 선택</strong>을 누르세요. 원하는 범위를 드래그한 뒤 <strong>적용</strong>을 누르면 됩니다.</p>
+</section>
+<section>
+  <h2>3.8.0에서 달라진 점</h2>
+  <dl>
+    <div>
+      <dt>영상 자동 맞춤</dt>
+      <dd>가로 영상과 세로 영상을 번갈아 맞춰도 PIP 창의 크기와 위치가 유지됩니다. 원본 비율을 유지하면 영상 주변에 여백이 생길 수 있습니다.</dd>
+    </div>
+    <div>
+      <dt>조작 모드</dt>
+      <dd>다른 창에서 작업하다 PIP로 돌아왔을 때 첫 클릭이 전달되지 않던 문제를 개선했습니다. 원본 창은 다른 창으로 가려도 되지만 최소화하면 조작이 제한됩니다.</dd>
+    </div>
+    <div>
+      <dt>영상 앞뒤 이동</dt>
+      <dd><strong>설정 → 단축키 설정 → 유튜브 재생 제어</strong>에서 사용할 키를 지정하세요. 일반 영상에서 뒤로 이동은 유튜브의 <kbd>J</kbd>, 앞으로 이동은 <kbd>L</kbd> 키와 같은 동작을 합니다.</dd>
+    </div>
+    <div>
+      <dt>숨김 후 이어 보기</dt>
+      <dd>단축키로 PIP를 숨기면 재생 중인 유튜브 영상이 멈춥니다. 같은 단축키를 누르거나 트레이 아이콘을 더블클릭하면 PIP가 멈춘 영상만 이어서 재생합니다. 이 기능은 기본으로 켜져 있으며 <strong>설정 → 재생과 조작</strong>에서 끌 수 있습니다.</dd>
+    </div>
+    <div>
+      <dt>설정창</dt>
+      <dd>설정창을 넓히고 왼쪽에 항목별 메뉴를 배치했습니다. <strong>시작 및 복원</strong>에서 마지막 창 크기와 브라우저 연결을 복원할지 선택할 수 있습니다.</dd>
+    </div>
+  </dl>
+</section>
 <footer>YoutubePIP · <a href="https://github.com/CHAN-0308/youtubepip">GitHub 프로젝트</a></footer>
 </main>
 </body>

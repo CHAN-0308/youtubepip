@@ -328,6 +328,11 @@ internal static class Program
         Check(draft.ShortsNextShortcut==(int)(Keys.Control|Keys.Shift|Keys.PageDown) && settings.ShortsNextShortcut==next,"Unsaved shortcut isolation");
         RenderSettings(popup,"shortcut-settings.png");
         RenderSettings(dialog,"pip-settings.png");
+        for (int i = 0; i < 4; i++)
+        {
+            typeof(NewSettingsDialog).GetMethod("SelectSection",Instance)!.Invoke(dialog,new object[]{i});
+            RenderSettings(dialog,$"settings-page-{i}.png");
+        }
         Console.WriteLine("PASS: global shortcut registration, external conflict rollback, disable, unsaved UI isolation and settings renders.");
     }
 

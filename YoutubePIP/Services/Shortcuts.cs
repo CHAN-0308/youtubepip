@@ -29,8 +29,8 @@ internal static class ShortcutKeys
             (Name: nameof(settings.ShortsNextShortcut), Title: "다음 영상", Value: settings.ShortsNextShortcut, Enabled: settings.ShortcutsEnabled),
             (Name: nameof(settings.ShortsPreviousShortcut), Title: "이전 영상", Value: settings.ShortsPreviousShortcut, Enabled: settings.ShortcutsEnabled),
             (Name: nameof(settings.PlayPauseShortcut), Title: "재생 / 일시정지", Value: settings.PlayPauseShortcut, Enabled: true),
-            (Name: nameof(settings.SeekBackwardShortcut), Title: "5초 뒤로", Value: settings.SeekBackwardShortcut, Enabled: true),
-            (Name: nameof(settings.SeekForwardShortcut), Title: "5초 앞으로", Value: settings.SeekForwardShortcut, Enabled: true),
+            (Name: nameof(settings.SeekBackwardShortcut), Title: "영상 뒤로", Value: settings.SeekBackwardShortcut, Enabled: true),
+            (Name: nameof(settings.SeekForwardShortcut), Title: "영상 앞으로", Value: settings.SeekForwardShortcut, Enabled: true),
             (Name: nameof(settings.ClickThroughShortcut), Title: "클릭스루", Value: settings.ClickThroughShortcut, Enabled: true),
             (Name: nameof(settings.SourceControlShortcut), Title: "조작 모드", Value: settings.SourceControlShortcut, Enabled: true),
             (Name: nameof(settings.HideWindowShortcut), Title: "화면 숨기기", Value: settings.HideWindowShortcut, Enabled: true)

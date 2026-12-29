@@ -642,8 +642,13 @@ public sealed partial class PipWindow : Form
         }
         RememberCrop(crop, GetFullSourceSize(), automatic);
         CancelCropSelection();
-        MatchWindowToSourceRatio();
-        KeepWindowOnScreen();
+        // Auto-fit changes the source rectangle only. DWM fits it inside the
+        // existing viewport, including when switching between wide and tall video.
+        if (!automatic)
+        {
+            MatchWindowToSourceRatio();
+            KeepWindowOnScreen();
+        }
         QueueGeometry();
         UpdateThumbnail();
         Invalidate();
@@ -1006,10 +1011,12 @@ public sealed partial class PipWindow : Form
     internal void RestoreWindow()
     {
         if (_closing || IsDisposed) return;
+        bool restoringHide = !Visible && _hiddenExitTimer.Enabled;
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         if (!Visible) Show();
         BringToFront();
         UpdateActivity();
+        if (restoringHide && _settings.PauseOnHide) RequestPlayback(PlaybackCommand.Resume);
     }
 
     protected override void OnVisibleChanged(EventArgs e)

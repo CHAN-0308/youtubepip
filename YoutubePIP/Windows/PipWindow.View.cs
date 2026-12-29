@@ -105,12 +105,7 @@ public sealed partial class PipWindow
             if (!view.Crop.IsEmpty) RememberCrop(view.Crop, view.SourceSize, automatic: false);
             if (!_settings.PositionLocked) Bounds = view.Bounds;
         }
-        else
-        {
-            // A fit restored at startup has no earlier selection in this session.
-            MatchWindowToSourceRatio();
-        }
-        KeepWindowOnScreen();
+        // Keep the current viewport if the fit was restored at startup.
         QueueGeometry();
         UpdateThumbnail();
         Invalidate();

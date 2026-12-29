@@ -61,12 +61,12 @@ internal sealed class NewSettingsPopup : Form
     private void AddText(string text,bool heading=true)=>Add(new Label {Text=text,AutoSize=true,ForeColor=heading?Color.FromArgb(34,34,34):Color.FromArgb(106,106,106),Font=new Font(Font,heading?FontStyle.Bold:FontStyle.Regular)});
     internal void AddShortcuts(AppSettings draft)
     {
+        ClientSize = new Size(780, 866);
         _shortcutDraft = draft;
         AddText("Ctrl 또는 Alt와 키를 함께 누르세요. Esc로 해제합니다.", false);
         AddText("Ctrl + 휠로 크기 조절 · Alt + 휠로 투명도 조절 · Shift + 드래그로 이동", false);
         void Binding(string title, string property, string accessible)
         {
-            AddText(title);
             var key = ActionButton(ShortcutKeys.Format((int)Property(property).GetValue(draft)!), () => { });
             key.AccessibleName = accessible; key.Width = 340;
             var error = new Label { AutoSize = true, ForeColor = Color.FromArgb(180, 25, 55), Visible = false, Margin = new Padding(0, 0, 0, 8), AccessibleName = title + " 오류" };
@@ -78,9 +78,11 @@ internal sealed class NewSettingsPopup : Form
                 _shortcutProperty = property; _shortcutButton = key;
                 key.Text = "Ctrl 또는 Alt + 키 입력 · ESC 해제"; key.Focus();
             };
-            var row = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, RowCount = 1 };
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var row = new TableLayoutPanel { AutoSize = true, ColumnCount = 3, RowCount = 1 };
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row.Controls.Add(new Label { Text = title, AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
             key.Dock = DockStyle.Fill;
             key.BackColor = Color.FromArgb(247, 247, 247);
             key.Margin = Padding.Empty;
@@ -92,8 +94,8 @@ internal sealed class NewSettingsPopup : Form
                 RefreshShortcutValidation();
             });
             clear.AccessibleName = accessible + " 해제";
-            row.Controls.Add(key, 0, 0);
-            row.Controls.Add(clear, 1, 0);
+            row.Controls.Add(key, 1, 0);
+            row.Controls.Add(clear, 2, 0);
             Add(row);
             Add(error);
         }
@@ -101,10 +103,10 @@ internal sealed class NewSettingsPopup : Form
         Binding("클릭스루 켜기 / 끄기", nameof(AppSettings.ClickThroughShortcut), "클릭스루 단축키");
         Binding("조작 모드 켜기 / 끄기", nameof(AppSettings.SourceControlShortcut), "조작 모드 단축키");
         AddText("유튜브 재생 제어");
-        AddText("일반 모드와 조작 모드에서 모두 사용할 수 있습니다.", false);
+        AddText("두 모드 모두 사용 가능 · 영상 뒤로는 J, 앞으로는 L 키로 이동합니다.", false);
         Binding("재생 / 일시정지", nameof(AppSettings.PlayPauseShortcut), "재생 / 일시정지 단축키");
-        Binding("5초 뒤로", nameof(AppSettings.SeekBackwardShortcut), "5초 뒤로 단축키");
-        Binding("5초 앞으로", nameof(AppSettings.SeekForwardShortcut), "5초 앞으로 단축키");
+        Binding("영상 뒤로", nameof(AppSettings.SeekBackwardShortcut), "영상 뒤로 단축키");
+        Binding("영상 앞으로", nameof(AppSettings.SeekForwardShortcut), "영상 앞으로 단축키");
         var group = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, RowCount = 1 };
         group.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         group.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
